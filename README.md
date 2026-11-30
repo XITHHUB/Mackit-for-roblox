@@ -65,7 +65,10 @@ Every option is optional.
 | `SubTitle` | `"v" .. Version` | Text next to the title |
 | `Version` | `"1.0.0"` | Your hub's version, shown in the Info tab |
 | `Folder` | `"MacKit"` | Config folder in the executor workspace (letters, digits, `-`, `_`). It also identifies the window: running the script again replaces the old window |
-| `Logo` | — | Asset id or `rbxassetid://…`, shown next to the title and on the pill |
+| `Logo` | — | Asset id, `rbxassetid://…` or an image link, shown next to the title and on the pill |
+| `BackgroundUrl` | — | Default window background (see [Background images](#background-images)) |
+| `ImageConverter` | `https://wsrv.nl/?url=%s&output=png` | Turns WebP/GIF/AVIF/BMP into PNG (`false` = never) |
+| `MaxGifFrames` / `GifWidth` | `48` / `720` | GIF animation limits |
 | `Theme` | `"Dark"` | `"Light"` or `"Dark"` |
 | `Accent` | `#0A84FF` | Accent `Color3` |
 | `MenuKey` | `"RightControl"` | Show/hide key (name or `Enum.KeyCode`) |
@@ -166,7 +169,8 @@ Window:RefreshDropdown(id, values)
 Window:RefreshKeybinds()
 Window:SetTheme("Light" | "Dark")
 Window:SetAccent(Color3)
-Window:SetLogo(assetId)                          -- "" removes it
+Window:SetLogo(assetIdOrLink)                    -- "" removes it
+Window:SetBackground(url)                        -- "" removes it; see Background images
 Window:Toggle(open)                              -- true = open, false = hide, nil = flip
 Window:IsReady()                                 -- false while building and after unload
 Window:Finalize()                                -- optional: adds Info/Settings now instead of after your script finishes
@@ -214,11 +218,16 @@ Window.Options.AutoParry:Hide()
 - **Locked keybinds**: they don't fire, and the keybind list shows them as `LOCK`.
 - **Locks and hidden states**: they aren't saved, so set them from your script each time it runs.
 
-## Settings tab
+## Background images
+
+```lua
+Window:SetBackground("https://i.imgur.com/abc123.gif")
+```
 
 | Section | What's in it |
 | --- | --- |
 | **Interface** | Theme, accent colour, UI scale (0.75–1.25), menu key, account card, watermark, keybind list, mute notifications (errors still show) |
+| **Background** | Image link, show/hide, image visibility, animate GIFs, clear image cache, remove background |
 | **Animations** | Open/close style, smooth theme fade |
 | **Config** | Profile picker, create/duplicate/rename, autosave on/off and delay, export (clipboard) / import JSON, save now, reset profile, delete profile |
 | **Server & UI** | Rejoin, Copy JobId, Reload UI, Unload |
@@ -261,6 +270,8 @@ kept, so a feature that's temporarily removed doesn't lose its setting.
 | Function | Used for | Without it |
 | --- | --- | --- |
 | `writefile`, `readfile`, `isfile`, `isfolder`, `makefolder` | Config file, icon cache | Settings only live in memory (a warning toast says so) |
+| `getcustomasset` | Background and logo images from links | Asset ids still work; links don't |
+| `listfiles`, `delfile` | Clear image cache | The button removes nothing |
 | `setclipboard` | Export, Copy JobId | Shown in a toast or printed to the console |
 | `gethui` / `protectgui` | Protecting the GUI | Falls back to CoreGui, then PlayerGui |
 | `getgenv` | Replacing the old window when re-run | `_G` |

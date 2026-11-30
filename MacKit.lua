@@ -129,6 +129,302 @@ function MacKit.Icon(name, folder)
 	return full and full["lucide-" .. name] or nil
 end
 
+--════════════════════════════════════════════════════════════════════════════
+-- Images from links (backgrounds, logos)
+-- Roblox only shows PNG/JPG, so other formats go through a converter (wsrv.nl by default:
+-- it downloads the link itself and returns a PNG). GIFs are split into frames and animated.
+-- Everything is cached in <Folder>/cache, so a link is only downloaded once.
+--════════════════════════════════════════════════════════════════════════════
+local DEFAULT_CONVERTER = "https://wsrv.nl/?url=%s&output=png"
+local imageJobs = {} -- url -> waiting callbacks, so two requests for one link download once
+
+local function httpGet(url)
+	local ok, body, code = pcall(function()
+		local req = request or http_request or (syn and syn.request)
+		if req then
+			local r = req({ Url = url, Method = "GET" })
+			return r.Body, r.StatusCode
+		end
+		return game:HttpGet(url), 200
+	end)
+	if not ok or type(body) ~= "string" or (tonumber(code) or 200) >= 400 then
+		return nil
+	end
+	return body
+end
+
+local function sniff(bytes)
+	if type(bytes) ~= "string" or #bytes < 12 then
+		return nil
+	end
+	local h = bytes:sub(1, 12)
+	if h:sub(1, 4) == "\137PNG" then return "png" end
+	if h:sub(1, 2) == "\255\216" then return "jpg" end
+	if h:sub(1, 3) == "GIF" then return "gif" end
+	if h:sub(1, 4) == "RIFF" and h:sub(9, 12) == "WEBP" then return "webp" end
+	if h:sub(5, 8) == "ftyp" then return "avif" end
+	if h:sub(1, 2) == "BM" then return "bmp" end
+	if h:match("^%s*<") then return "html" end
+	return "other"
+end
+
+local function hashOf(s)
+	local h = 5381
+	for i = 1, #s do
+		h = (h * 33 + s:byte(i)) % 4294967296
+	end
+	return string.format("%08x", h)
+end
+
+-- turns share/page links into direct image links
+local function normalizeImageUrl(url)
+	url = tostring(url or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	local user, repo, rest = url:match("^https?://github%.com/([^/]+)/([^/]+)/blob/(.+)$")
+	if user then
+		return ("https://raw.githubusercontent.com/%s/%s/%s"):format(user, repo, rest)
+	end
+	local imgur = url:match("^https?://imgur%.com/([%w]+)$") or url:match("^https?://www%.imgur%.com/([%w]+)$")
+	if imgur then
+		return "https://i.imgur.com/" .. imgur .. ".png" -- imgur serves the real format whatever the extension
+	end
+	if url:find("dropbox%.com") then
+		url = url:gsub("([?&])dl=0", "%1raw=1")
+		if not url:find("raw=1") and not url:find("dl=1") then
+			url = url .. (url:find("?", 1, true) and "&" or "?") .. "raw=1"
+		end
+	end
+	return url
+end
+
+-- frame delays (seconds) of a GIF, read from its blocks; one entry per frame
+local function gifDelays(b)
+	if #b < 13 then
+		return {}
+	end
+	local pos = 14
+	local flags = b:byte(11)
+	if bit32.band(flags, 0x80) ~= 0 then
+		pos += 3 * 2 ^ (bit32.band(flags, 7) + 1)
+	end
+	local delays, pending = {}, nil
+	local function skipBlocks()
+		while true do
+			local size = b:byte(pos)
+			if not size then
+				return false
+			end
+			pos += 1
+			if size == 0 then
+				return true
+			end
+			pos += size
+		end
+	end
+	while pos <= #b do
+		local c = b:byte(pos)
+		if c == 0x21 then -- extension
+			if b:byte(pos + 1) == 0xF9 and b:byte(pos + 5) then -- graphic control: delay in 1/100 s
+				pending = (b:byte(pos + 4) + b:byte(pos + 5) * 256) / 100
+			end
+			pos += 2
+			if not skipBlocks() then break end
+		elseif c == 0x2C then -- image
+			local f = b:byte(pos + 9) or 0
+			pos += 10
+			if bit32.band(f, 0x80) ~= 0 then
+				pos += 3 * 2 ^ (bit32.band(f, 7) + 1)
+			end
+			pos += 1 -- LZW code size
+			if not skipBlocks() then break end
+			table.insert(delays, (pending and pending >= 0.02) and pending or 0.1)
+			pending = nil
+		else
+			break -- 0x3B trailer, or something unexpected
+		end
+	end
+	return delays
+end
+
+--[[ MacKit.LoadImage(url, folder?, options?, onProgress?) -> { frames = { contentId… }, delays = { s… }, kind } | nil, err
+	options: ImageConverter (format string with %s, or false), MaxGifFrames (48), GifWidth (720) ]]
+function MacKit.LoadImage(url, folder, options, onProgress)
+	options = options or {}
+	if url == nil or url == "" then
+		return nil, "No link given."
+	end
+	if type(url) == "number" or tostring(url):match("^%d+$") then
+		return { frames = { "rbxassetid://" .. tostring(url) }, delays = { 0 }, kind = "asset" }
+	end
+	if tostring(url):find("^rbxasset") then
+		return { frames = { url }, delays = { 0 }, kind = "asset" }
+	end
+	if not FILES or type(getcustomasset) ~= "function" then
+		return nil, "This executor can't show images from links (needs writefile + getcustomasset). Use an rbxassetid instead."
+	end
+	url = normalizeImageUrl(url)
+	folder = (folder or "MacKit") .. "/cache"
+	pcall(function()
+		local root = folder:match("^(.-)/cache$")
+		if root and not isfolder(root) then makefolder(root) end
+		if not isfolder(folder) then makefolder(folder) end
+	end)
+	local key = hashOf(url)
+	local metaPath = folder .. "/img_" .. key .. ".json"
+	local progress = function(msg)
+		if onProgress then pcall(onProgress, msg) end
+	end
+
+	-- cached?
+	local okMeta, meta = pcall(function()
+		return isfile(metaPath) and HttpService:JSONDecode(readfile(metaPath)) or nil
+	end)
+	if okMeta and type(meta) == "table" and type(meta.files) == "table" and #meta.files > 0 then
+		local frames, okAll = {}, true
+		for _, p in ipairs(meta.files) do
+			if not isfile(p) then okAll = false break end
+			local okA, id = pcall(getcustomasset, p)
+			if not okA then okAll = false break end
+			table.insert(frames, id)
+		end
+		if okAll then
+			return { frames = frames, delays = meta.delays or { 0 }, kind = meta.kind or "png", cached = true }
+		end
+	end
+
+	-- one download per link at a time
+	if imageJobs[url] then
+		local waiting = coroutine.running()
+		table.insert(imageJobs[url], waiting)
+		return coroutine.yield()
+	end
+	imageJobs[url] = {}
+	local function finish(res, err)
+		local waiting = imageJobs[url]
+		imageJobs[url] = nil
+		for _, co in ipairs(waiting or {}) do
+			task.spawn(co, res, err)
+		end
+		return res, err
+	end
+
+	local converter = options.ImageConverter
+	if converter == nil then converter = DEFAULT_CONVERTER end
+	local function convert(extra)
+		if not converter then return nil end
+		local out = httpGet(converter:format(HttpService:UrlEncode(url)) .. (extra or ""))
+		local k = sniff(out)
+		return (k == "png" or k == "jpg") and out or nil
+	end
+
+	progress("Downloading…")
+	local raw = httpGet(url)
+	local kind = sniff(raw)
+	if not raw or not kind or kind == "html" then
+		-- some hosts refuse plain downloads; the converter fetches it its own way
+		progress("Trying the converter…")
+		local png = convert()
+		if png then
+			raw, kind = png, "png"
+		elseif kind == "html" then
+			return finish(nil, "That link is a web page, not an image. Use the direct image link (right-click the image → Copy image address).")
+		else
+			return finish(nil, "Couldn't download that link. Check it opens in a browser (Discord links expire after about a day).")
+		end
+	end
+
+	local files, delays = {}, {}
+	if kind == "png" or kind == "jpg" then
+		local p = folder .. "/img_" .. key .. "." .. kind
+		writefile(p, raw)
+		files, delays = { p }, { 0 }
+	elseif kind == "gif" then
+		local all = gifDelays(raw)
+		local n = #all
+		local maxFrames = math.max(1, options.MaxGifFrames or 48)
+		local step = math.max(1, math.ceil(n / maxFrames))
+		if n <= 1 then
+			local png = convert()
+			if not png then return finish(nil, "Couldn't convert the GIF (converter unreachable).") end
+			local p = folder .. "/img_" .. key .. ".png"
+			writefile(p, png)
+			files, delays = { p }, { 0 }
+		else
+			-- frames to keep (every step-th) and how long each one shows
+			local picks = {}
+			for i = 0, n - 1, step do
+				local d = 0
+				for j = i + 1, math.min(i + step, n) do
+					d += all[j]
+				end
+				table.insert(picks, { page = i, delay = d })
+			end
+			-- convert 6 frames at a time (one by one took ~1.4 s per frame)
+			local results, nextIndex, done, running = {}, 1, 0, 0
+			local width = options.GifWidth or 720
+			for _ = 1, math.min(6, #picks) do
+				running += 1
+				task.spawn(function()
+					while nextIndex <= #picks do
+						local k = nextIndex
+						nextIndex += 1
+						results[k] = convert(string.format("&page=%d&w=%d", picks[k].page, width)) or false
+						done += 1
+						progress(string.format("Converting GIF frames %d / %d…", done, #picks))
+					end
+					running -= 1
+				end)
+			end
+			while running > 0 do
+				task.wait()
+			end
+			for k, pick in ipairs(picks) do
+				local png = results[k]
+				if png then
+					local p = string.format("%s/img_%s_%03d.png", folder, key, #files + 1)
+					writefile(p, png)
+					table.insert(files, p)
+					table.insert(delays, pick.delay)
+				elseif #delays > 0 then
+					delays[#delays] += pick.delay -- a frame failed: hold the previous one longer
+				end
+			end
+			if #files == 0 then
+				return finish(nil, "Couldn't convert the GIF (converter unreachable).")
+			end
+		end
+	else -- webp, avif, bmp, anything else: let the converter turn it into a PNG
+		progress("Converting " .. kind:upper() .. "…")
+		local png = convert()
+		if not png then
+			return finish(nil, converter and "Couldn't convert that image (converter unreachable or unsupported file)." or "That format needs the image converter, which is turned off.")
+		end
+		local p = folder .. "/img_" .. key .. ".png"
+		writefile(p, png)
+		files, delays = { p }, { 0 }
+	end
+
+	pcall(writefile, metaPath, HttpService:JSONEncode({ url = url, kind = kind, files = files, delays = delays }))
+	local frames = {}
+	for _, p in ipairs(files) do
+		table.insert(frames, getcustomasset(p))
+	end
+	return finish({ frames = frames, delays = delays, kind = kind })
+end
+
+-- removes every cached image; returns how many files were deleted
+function MacKit.ClearImageCache(folder)
+	local n = 0
+	pcall(function()
+		for _, p in ipairs(listfiles((folder or "MacKit") .. "/cache")) do
+			if tostring(p):match("img_[%x]+") then
+				delfile(p)
+				n += 1
+			end
+		end
+	end)
+	return n
+end
+
 local FONT_FAMILY = "rbxasset://fonts/families/BuilderSans.json"
 local fontCache = {}
 local function font(weight)
@@ -608,6 +904,12 @@ function MacKit:CreateWindow(opts)
 	self:_bind(main, "BackgroundColor3", "Window")
 	self:_stroke(main)
 	self.Main = main
+	-- background image (Window:SetBackground / Settings → Background), behind everything in the window
+	self.BgImage = new("ImageLabel", {
+		Name = "Background", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Crop,
+		ImageTransparency = 0.4, Visible = false, ZIndex = 0, Parent = main,
+	})
+	corner(self.BgImage, 10)
 
 	local side = self.Compact and 0 or (opts.TabWidth or 176)
 	self.SideWidth = side
@@ -722,6 +1024,10 @@ function Window:_computeTheme()
 	t.Link = self.ThemeName == "Dark" and mix(a, WHITE, 0.78) or t.AccentFill
 	t.AccentHover = mix(t.AccentFill, WHITE, 0.9)
 	t.AccentDown = mix(t.AccentFill, BLACK, 0.85)
+	-- with a background image showing, the sidebar and cards let it through a little
+	local glass = self._bgOn and self._bgShow ~= false
+	t.SidebarT = glass and 0.3 or 0
+	t.CardT = glass and 0.15 or 0
 	self.T = t
 end
 
@@ -908,11 +1214,13 @@ end
 function Window:_buildSidebar(main, side)
 	local sb = new("Frame", { Name = "Sidebar", Size = UDim2.new(0, side, 1, 0), BorderSizePixel = 0, Parent = main })
 	self:_bind(sb, "BackgroundColor3", "Sidebar")
+	self:_bind(sb, "BackgroundTransparency", "SidebarT")
 	-- Main is a plain Frame (sharp text), which clips square: round the sidebar's own left corners and
 	-- square its right edge with a filler strip so it matches the window's 10 px corners
 	corner(sb, 10)
 	local fill = new("Frame", { Name = "SquareEdge", Position = UDim2.new(1, -10, 0, 0), Size = UDim2.new(0, 10, 1, 0), BorderSizePixel = 0, Parent = sb })
 	self:_bind(fill, "BackgroundColor3", "Sidebar")
+	self:_bind(fill, "BackgroundTransparency", "SidebarT")
 	local div = new("Frame", { Size = UDim2.new(0, 1, 1, 0), Position = UDim2.new(1, -1, 0, 0), BorderSizePixel = 0, Parent = sb })
 	self:_bind(div, "BackgroundColor3", "Stroke")
 	self:_bind(div, "BackgroundTransparency", "StrokeT")
@@ -1107,13 +1415,82 @@ function Window:_updateDivider()
 	self.ToolbarDivider.Visible = self.Compact or scrolled == true
 end
 
+-- id: asset id, rbxassetid://, Lucide name, or an image link (downloaded like backgrounds)
 function Window:SetLogo(id)
-	local img = MacKit.Icon(id, self.Folder)
-	self.LogoImage.Image = img or ""
-	self.LogoImage.Visible = img ~= nil
-	if self.PillIcon then
-		self.PillIcon.Image = img or ""
-		self.PillLetter.Visible = img == nil
+	local function apply(img)
+		self.LogoImage.Image = img or ""
+		self.LogoImage.Visible = img ~= nil
+		if self.PillIcon then
+			self.PillIcon.Image = img or ""
+			self.PillLetter.Visible = img == nil
+		end
+	end
+	if type(id) == "string" and id:match("^https?://") then
+		apply(nil)
+		task.spawn(function()
+			local res = MacKit.LoadImage(id, self.Folder, self.Opts)
+			if res and not self._dead then apply(res.frames[1]) end
+		end)
+		return
+	end
+	apply(MacKit.Icon(id, self.Folder))
+end
+
+--[[ Window:SetBackground(url): PNG, JPG, WebP, GIF (animated), AVIF, BMP; direct links, Discord, Imgur,
+	GitHub and Dropbox links, or an asset id. "" removes it. Loads in the background; returns at once. ]]
+function Window:SetBackground(url)
+	self._bgToken = (self._bgToken or 0) + 1
+	local token = self._bgToken
+	self._bgUrl = url
+	if not url or url == "" then
+		self._bgOn = false
+		self.BgImage.Visible = false
+		self.BgImage.Image = ""
+		self:_applyTheme()
+		self:_bgStatus("No background.")
+		return
+	end
+	self:_bgStatus("Loading…")
+	task.spawn(function()
+		local res, err = MacKit.LoadImage(url, self.Folder, self.Opts, function(msg)
+			if token == self._bgToken then self:_bgStatus(msg) end
+		end)
+		if token ~= self._bgToken or self._dead then
+			return
+		end
+		if not res then
+			self:_bgStatus("⚠ " .. tostring(err))
+			self:Notify("Background", tostring(err), 6, "Warning")
+			return
+		end
+		self.BgImage.Image = res.frames[1]
+		self._bgOn = true
+		self.BgImage.Visible = self._bgShow ~= false
+		self:_applyTheme()
+		local what = #res.frames > 1 and string.format("Animated GIF, %d frames", #res.frames) or (res.kind or "image"):upper()
+		self:_bgStatus(what .. (res.cached and " · from cache" or " · downloaded"))
+		if #res.frames > 1 then
+			pcall(function() game:GetService("ContentProvider"):PreloadAsync(res.frames) end)
+			while token == self._bgToken and not self._dead do
+				for i, frame in ipairs(res.frames) do
+					if token ~= self._bgToken or self._dead then
+						return
+					end
+					-- paused while hidden or when animation is off (keeps the current frame)
+					if self.Visible and self._bgAnimate ~= false then
+						self.BgImage.Image = frame
+					end
+					task.wait(math.max(res.delays[i] or 0.1, 0.03))
+				end
+			end
+		end
+	end)
+end
+
+function Window:_bgStatus(text)
+	self._bgStatusText = text
+	if self._bgStatusEl then
+		pcall(function() self._bgStatusEl:SetDesc(text) end)
 	end
 end
 
@@ -1769,6 +2146,7 @@ function Window:Tab(title, icon, options)
 		local hero = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 0, Parent = page })
 		corner(hero, 10)
 		self:_bind(hero, "BackgroundColor3", "Surface")
+		self:_bind(hero, "BackgroundTransparency", "CardT")
 		self:_stroke(hero)
 		padding(hero, 14)
 		local tile = new("Frame", { Size = UDim2.fromOffset(40, 40), BackgroundColor3 = tab.TileColor, Parent = hero })
@@ -1991,6 +2369,7 @@ function Tab:Section(title)
 	local card = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Parent = outer })
 	corner(card, 10)
 	W:_bind(card, "BackgroundColor3", "Surface")
+	W:_bind(card, "BackgroundTransparency", "CardT")
 	W:_stroke(card)
 	list(card, 0)
 	local sec = setmetatable({ Window = W, Card = card, Outer = outer, Header = header, Tab = self, Title = title, _n = 0 }, Section)
@@ -3274,6 +3653,7 @@ function Window:_search(text)
 	local card = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 1, Parent = page })
 	corner(card, 10)
 	self:_bind(card, "BackgroundColor3", "Surface")
+	self:_bind(card, "BackgroundTransparency", "CardT")
 	self:_stroke(card)
 	list(card, 0)
 	local n = 0
@@ -3432,7 +3812,9 @@ function Window:Finalize()
 		self:_buildInfoTab()
 	end
 	if self.Opts.SettingsTab ~= false then
-		self:_buildSettingsTab()
+		self:_buildSettingsTab() -- its Background section loads the saved / default background
+	elseif self.Opts.BackgroundUrl then
+		self:SetBackground(self.Opts.BackgroundUrl)
 	end
 	local p = self.Config._profile()
 	self:_applyRect(p.Window)
@@ -3507,6 +3889,35 @@ function Window:_buildSettingsTab()
 	ui:Toggle("UI_Mute", { Title = "Mute notifications", Description = "Errors are still shown", Default = false, Callback = function(v)
 		W._muted = v
 	end })
+
+	local bg = tab:Section("Background")
+	W._bgStatusEl = bg:Paragraph({ Title = "", Content = W._bgStatusText or "No background." })
+	-- these three run before the link so the first image already uses them
+	bg:Toggle("UI_BackgroundShow", { Title = "Show background", Default = true, Callback = function(v)
+		W._bgShow = v
+		W.BgImage.Visible = v and W._bgOn == true
+		W:_applyTheme()
+	end })
+	bg:Slider("UI_BackgroundOpacity", { Title = "Image visibility", Min = 5, Max = 100, Default = 60, Rounding = 0, Suffix = "%", Callback = function(v)
+		W.BgImage.ImageTransparency = 1 - v / 100
+	end })
+	bg:Toggle("UI_BackgroundAnimate", { Title = "Animate GIFs", Description = "Pauses while the window is hidden", Default = true, Callback = function(v)
+		W._bgAnimate = v
+	end })
+	local link = bg:Input("UI_BackgroundUrl", {
+		Title = "Image link", Description = "PNG, JPG, WebP, GIF, Discord, Imgur, GitHub or an asset id",
+		Placeholder = "https://…", Default = W.Opts.BackgroundUrl or "", Finished = true,
+		Callback = function(url) W:SetBackground(url) end,
+	})
+	bg:Buttons({
+		{ Title = "Clear image cache", Callback = function()
+			local n = MacKit.ClearImageCache(W.Folder)
+			W:Notify("Background", string.format("Removed %d cached file(s).", n), 3, "Success")
+		end },
+		{ Title = "Remove background", Style = "Destructive", Callback = function()
+			link:SetValue("")
+		end },
+	})
 
 	local anim = tab:Section("Animations")
 	anim:Dropdown("UI_AnimationStyle", { Title = "Open / close animation", Values = { "Zoom", "Fade", "Slide", "Pop", "None" }, Default = self.AnimStyle, Callback = function(v)
