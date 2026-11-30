@@ -245,8 +245,267 @@ local function gifDelays(b)
 	return delays
 end
 
+-- GIF LZW: decodes one frame's image data into palette indices (a buffer of npix bytes)
+local function lzwDecode(data, minCode, npix, tick)
+	local out = buffer.create(npix)
+	local src = buffer.fromstring(data)
+	local srcLen = #data
+	local clear = bit32.lshift(1, minCode)
+	local eoi = clear + 1
+	local codeSize = minCode + 1
+	local codeMask = bit32.lshift(1, codeSize) - 1
+	local nextCode = eoi + 1
+	local prefix, suffix, first, length = table.create(4096, -1), table.create(4096, 0), table.create(4096, 0), table.create(4096, 0)
+	for i = 0, clear - 1 do
+		prefix[i], suffix[i], first[i], length[i] = -1, i, i, 1
+	end
+	local prev = -1
+	local bitPos, totalBits = 0, srcLen * 8
+	local outPos = 0
+	local n = 0
+	while bitPos + codeSize <= totalBits and outPos < npix do
+		n += 1
+		if n % 4096 == 0 then
+			tick()
+		end
+		local byte = bit32.rshift(bitPos, 3)
+		local raw = buffer.readu8(src, byte)
+		if byte + 1 < srcLen then raw += buffer.readu8(src, byte + 1) * 256 end
+		if byte + 2 < srcLen then raw += buffer.readu8(src, byte + 2) * 65536 end
+		local code = bit32.band(bit32.rshift(raw, bitPos % 8), codeMask)
+		bitPos += codeSize
+		if code == clear then
+			codeSize = minCode + 1
+			codeMask = bit32.lshift(1, codeSize) - 1
+			nextCode = eoi + 1
+			prev = -1
+		elseif code == eoi then
+			break
+		else
+			if prev ~= -1 then
+				if code > nextCode then
+					break -- corrupt stream
+				end
+				-- new entry = prev string + first char of this one (KwKwK case: code == nextCode)
+				if nextCode < 4096 then
+					local firstChar = code < nextCode and first[code] or first[prev]
+					prefix[nextCode], suffix[nextCode] = prev, firstChar
+					first[nextCode], length[nextCode] = first[prev], length[prev] + 1
+					nextCode += 1
+					if nextCode == codeMask + 1 and codeSize < 12 then
+						codeSize += 1
+						codeMask = bit32.lshift(1, codeSize) - 1
+					end
+				end
+			elseif code >= clear then
+				break -- first code after a clear must be a literal
+			end
+			-- write the string for `code`, back to front
+			local len = length[code]
+			local p = outPos + len - 1
+			local c = code
+			while c ~= -1 do
+				if p < npix then
+					buffer.writeu8(out, p, suffix[c])
+				end
+				p -= 1
+				c = prefix[c]
+			end
+			outPos += len
+			prev = code
+		end
+	end
+	return out
+end
+
+--[[ MacKit.DecodeGif(bytes, options) decodes a GIF in Luau and hands every frame to options.OnFrame as a
+	24-bit BMP string (Roblox shows BMP through getcustomasset) plus its delay in seconds. Handles global /
+	local colour tables, transparency, interlacing, frame offsets and all disposal methods.
+	options: MaxWidth (480; frames are scaled down to this), MaxFrames (300; extra frames are merged into
+	the previous one's delay), OnFrame(bmp, delay), OnProgress(done, total). Yields between frames. ]]
+function MacKit.DecodeGif(raw, options)
+	options = options or {}
+	assert(type(buffer) == "table", "this executor has no buffer library")
+	local b = buffer.fromstring(raw)
+	local len = #raw
+	assert(len > 13 and raw:sub(1, 3) == "GIF", "not a GIF")
+	local W, H = buffer.readu16(b, 6), buffer.readu16(b, 8)
+	assert(W > 0 and H > 0 and W <= 4096 and H <= 4096, "bad GIF size")
+	local flags = buffer.readu8(b, 10)
+	local pos = 13
+	local gct = nil -- byte offset of the global colour table
+	if bit32.band(flags, 0x80) ~= 0 then
+		gct = pos
+		pos += 3 * bit32.lshift(1, bit32.band(flags, 7) + 1)
+	end
+	local total = #gifDelays(raw)
+	local keepEvery = math.max(1, math.ceil(total / (options.MaxFrames or 300)))
+
+	-- output size (scaled down, never up) and the nearest-neighbour column map
+	local outW = math.min(W, options.MaxWidth or 480)
+	local outH = math.max(1, math.floor(H * outW / W + 0.5))
+	local colMap = table.create(outW, 0)
+	for x = 0, outW - 1 do
+		colMap[x] = math.floor(x * W / outW) * 3
+	end
+	local rowSize = math.ceil(outW * 3 / 4) * 4
+	local bmpSize = 54 + rowSize * outH
+	local function bmpFrom(canvas)
+		local out = buffer.create(bmpSize)
+		buffer.writestring(out, 0, "BM")
+		buffer.writeu32(out, 2, bmpSize)
+		buffer.writeu32(out, 10, 54)
+		buffer.writeu32(out, 14, 40)
+		buffer.writei32(out, 18, outW)
+		buffer.writei32(out, 22, outH) -- positive height = rows stored bottom-up
+		buffer.writeu16(out, 26, 1)
+		buffer.writeu16(out, 28, 24)
+		buffer.writeu32(out, 34, rowSize * outH)
+		for oy = 0, outH - 1 do
+			if oy % 16 == 0 then
+				tick()
+			end
+			local srcRow = math.floor(oy * H / outH) * W * 3
+			local dst = 54 + (outH - 1 - oy) * rowSize
+			for ox = 0, outW - 1 do
+				local s = srcRow + colMap[ox]
+				buffer.writeu8(out, dst, buffer.readu8(canvas, s + 2)) -- B
+				buffer.writeu8(out, dst + 1, buffer.readu8(canvas, s + 1)) -- G
+				buffer.writeu8(out, dst + 2, buffer.readu8(canvas, s)) -- R
+				dst += 3
+			end
+		end
+		return buffer.tostring(out)
+	end
+
+	local canvas = buffer.create(W * H * 3) -- RGB, starts black
+	-- work in ~8 ms slices so the game keeps its frame rate while a big GIF decodes
+	local sliceStart = os.clock()
+	local function tick()
+		if os.clock() - sliceStart > 0.008 then
+			task.wait()
+			sliceStart = os.clock()
+		end
+	end
+	local disposal, transparent, delay = 0, nil, 0.1
+	local frameNo, pendingDelay = 0, 0
+	local palR, palG, palB = table.create(256, 0), table.create(256, 0), table.create(256, 0)
+	while pos < len do
+		local c = buffer.readu8(b, pos)
+		if c == 0x21 then -- extension
+			if buffer.readu8(b, pos + 1) == 0xF9 and pos + 6 < len then -- graphic control
+				local packed = buffer.readu8(b, pos + 3)
+				disposal = bit32.band(bit32.rshift(packed, 2), 7)
+				local d = buffer.readu16(b, pos + 4) / 100
+				delay = d >= 0.02 and d or 0.1 -- browsers treat 0–0.01 s as 0.1 s
+				transparent = bit32.band(packed, 1) ~= 0 and buffer.readu8(b, pos + 6) or nil
+			end
+			pos += 2
+			while pos < len do
+				local s = buffer.readu8(b, pos)
+				pos += 1
+				if s == 0 then break end
+				pos += s
+			end
+		elseif c == 0x2C then -- image
+			local fx, fy = buffer.readu16(b, pos + 1), buffer.readu16(b, pos + 3)
+			local fw, fh = buffer.readu16(b, pos + 5), buffer.readu16(b, pos + 7)
+			local f = buffer.readu8(b, pos + 9)
+			pos += 10
+			local ct, ctSize = gct, gct and bit32.lshift(1, bit32.band(flags, 7) + 1) or 0
+			if bit32.band(f, 0x80) ~= 0 then
+				ct = pos
+				ctSize = bit32.lshift(1, bit32.band(f, 7) + 1)
+				pos += 3 * ctSize
+			end
+			for i = 0, 255 do
+				if ct and i < ctSize then
+					palR[i], palG[i], palB[i] = buffer.readu8(b, ct + i * 3), buffer.readu8(b, ct + i * 3 + 1), buffer.readu8(b, ct + i * 3 + 2)
+				else
+					palR[i], palG[i], palB[i] = 0, 0, 0
+				end
+			end
+			local interlaced = bit32.band(f, 0x40) ~= 0
+			local minCode = buffer.readu8(b, pos)
+			pos += 1
+			local chunks = {}
+			while pos < len do
+				local s = buffer.readu8(b, pos)
+				pos += 1
+				if s == 0 then break end
+				table.insert(chunks, buffer.readstring(b, pos, math.min(s, len - pos)))
+				pos += s
+			end
+			local saved = nil
+			if disposal == 3 then -- "restore to previous": remember the canvas before drawing
+				saved = buffer.create(W * H * 3)
+				buffer.copy(saved, 0, canvas, 0)
+			end
+			local npix = fw * fh
+			if npix > 0 then
+				local idx = lzwDecode(table.concat(chunks), minCode, npix, tick)
+				-- interlaced rows come in 4 passes: 0,8,16… then 4,12… then 2,6… then 1,3…
+				local rowOf = table.create(fh, 0)
+				if interlaced then
+					local r = 0
+					for _, pass in ipairs({ { 0, 8 }, { 4, 8 }, { 2, 4 }, { 1, 2 } }) do
+						for y = pass[1], fh - 1, pass[2] do
+							rowOf[r] = y
+							r += 1
+						end
+					end
+				else
+					for y = 0, fh - 1 do rowOf[y] = y end
+				end
+				local i = 0
+				for r = 0, fh - 1 do
+					if r % 16 == 0 then
+						tick()
+					end
+					local cy = fy + rowOf[r]
+					if cy < H then
+						local base = (cy * W + fx) * 3
+						for x = 0, fw - 1 do
+							local v = buffer.readu8(idx, i + x)
+							if v ~= transparent and fx + x < W then
+								local o = base + x * 3
+								buffer.writeu8(canvas, o, palR[v])
+								buffer.writeu8(canvas, o + 1, palG[v])
+								buffer.writeu8(canvas, o + 2, palB[v])
+							end
+						end
+					end
+					i += fw
+				end
+			end
+			frameNo += 1
+			pendingDelay += delay
+			if (frameNo - 1) % keepEvery == keepEvery - 1 or frameNo == total then
+				options.OnFrame(bmpFrom(canvas), pendingDelay)
+				pendingDelay = 0
+			end
+			if options.OnProgress then
+				options.OnProgress(frameNo, total)
+			end
+			-- disposal of this frame before the next one is drawn
+			if disposal == 2 then
+				for y = fy, math.min(fy + fh, H) - 1 do
+					buffer.fill(canvas, (y * W + fx) * 3, 0, math.max(0, math.min(fw, W - fx)) * 3)
+				end
+			elseif disposal == 3 and saved then
+				canvas = saved
+			end
+			disposal, transparent, delay = 0, nil, 0.1
+			tick()
+		else
+			break -- 0x3B trailer or junk
+		end
+	end
+	return frameNo
+end
+
 --[[ MacKit.LoadImage(url, folder?, options?, onProgress?) -> { frames = { contentId… }, delays = { s… }, kind } | nil, err
-	options: ImageConverter (format string with %s, or false), MaxGifFrames (48), GifWidth (720) ]]
+	options: ImageConverter (format string with %s, or false), MaxGifFrames (300), GifWidth (480) ]]
 function MacKit.LoadImage(url, folder, options, onProgress)
 	options = options or {}
 	if url == nil or url == "" then
@@ -268,7 +527,7 @@ function MacKit.LoadImage(url, folder, options, onProgress)
 		if root and not isfolder(root) then makefolder(root) end
 		if not isfolder(folder) then makefolder(folder) end
 	end)
-	local key = hashOf(url)
+	local key = hashOf("v2|" .. url) -- v2: GIFs keep up to 150 frames (older caches kept 48)
 	local metaPath = folder .. "/img_" .. key .. ".json"
 	local progress = function(msg)
 		if onProgress then pcall(onProgress, msg) end
@@ -338,58 +597,76 @@ function MacKit.LoadImage(url, folder, options, onProgress)
 		writefile(p, raw)
 		files, delays = { p }, { 0 }
 	elseif kind == "gif" then
-		local all = gifDelays(raw)
-		local n = #all
-		local maxFrames = math.max(1, options.MaxGifFrames or 48)
-		local step = math.max(1, math.ceil(n / maxFrames))
-		if n <= 1 then
-			local png = convert()
-			if not png then return finish(nil, "Couldn't convert the GIF (converter unreachable).") end
-			local p = folder .. "/img_" .. key .. ".png"
-			writefile(p, png)
-			files, delays = { p }, { 0 }
-		else
-			-- frames to keep (every step-th) and how long each one shows
-			local picks = {}
-			for i = 0, n - 1, step do
-				local d = 0
-				for j = i + 1, math.min(i + step, n) do
-					d += all[j]
+		-- 1) decode it here, in Luau: fast, every frame, nothing sent anywhere
+		local okDecode, why = pcall(MacKit.DecodeGif, raw, {
+			MaxWidth = options.GifWidth or 480,
+			MaxFrames = options.MaxGifFrames or 300,
+			OnProgress = function(done, total) progress(string.format("Decoding GIF frame %d / %d…", done, total)) end,
+			OnFrame = function(bmp, delay)
+				local p = string.format("%s/img_%s_%03d.bmp", folder, key, #files + 1)
+				writefile(p, bmp)
+				table.insert(files, p)
+				table.insert(delays, delay)
+				if #files == 1 and options.OnFirstFrame then
+					pcall(options.OnFirstFrame, getcustomasset(p)) -- show it while the rest decode
 				end
-				table.insert(picks, { page = i, delay = d })
-			end
-			-- convert 6 frames at a time (one by one took ~1.4 s per frame)
-			local results, nextIndex, done, running = {}, 1, 0, 0
-			local width = options.GifWidth or 720
-			for _ = 1, math.min(6, #picks) do
-				running += 1
-				task.spawn(function()
-					while nextIndex <= #picks do
-						local k = nextIndex
-						nextIndex += 1
-						results[k] = convert(string.format("&page=%d&w=%d", picks[k].page, width)) or false
-						done += 1
-						progress(string.format("Converting GIF frames %d / %d…", done, #picks))
+			end,
+		})
+		if not okDecode or #files == 0 then
+			warn("[MacKit] couldn't decode the GIF here (" .. tostring(why) .. "), using the converter")
+			files, delays = {}, {}
+			-- 2) fallback: let the converter render each frame (slow: it decodes up to every frame)
+			local all = gifDelays(raw)
+			local n = #all
+			local step = math.max(1, math.ceil(n / (options.MaxGifFrames or 150)))
+			if n <= 1 then
+				local png = convert()
+				if not png then return finish(nil, "Couldn't convert the GIF (converter unreachable).") end
+				local p = folder .. "/img_" .. key .. ".png"
+				writefile(p, png)
+				files, delays = { p }, { 0 }
+			else
+				local picks = {}
+				for i = 0, n - 1, step do
+					local d = 0
+					for j = i + 1, math.min(i + step, n) do
+						d += all[j]
 					end
-					running -= 1
-				end)
-			end
-			while running > 0 do
-				task.wait()
-			end
-			for k, pick in ipairs(picks) do
-				local png = results[k]
-				if png then
-					local p = string.format("%s/img_%s_%03d.png", folder, key, #files + 1)
-					writefile(p, png)
-					table.insert(files, p)
-					table.insert(delays, pick.delay)
-				elseif #delays > 0 then
-					delays[#delays] += pick.delay -- a frame failed: hold the previous one longer
+					table.insert(picks, { page = i, delay = d })
 				end
-			end
-			if #files == 0 then
-				return finish(nil, "Couldn't convert the GIF (converter unreachable).")
+				-- 6 at a time: more makes the free converter throttle (16 at a time was slower than 8)
+				local results, nextIndex, done, running = {}, 1, 0, 0
+				local width = options.GifWidth or 480
+				for _ = 1, math.min(6, #picks) do
+					running += 1
+					task.spawn(function()
+						while nextIndex <= #picks do
+							local k = nextIndex
+							nextIndex += 1
+							results[k] = convert(string.format("&page=%d&w=%d&we", picks[k].page, width)) or false
+							done += 1
+							progress(string.format("Converting GIF frames %d / %d…", done, #picks))
+						end
+						running -= 1
+					end)
+				end
+				while running > 0 do
+					task.wait()
+				end
+				for k, pick in ipairs(picks) do
+					local png = results[k]
+					if png then
+						local p = string.format("%s/img_%s_%03d.png", folder, key, #files + 1)
+						writefile(p, png)
+						table.insert(files, p)
+						table.insert(delays, pick.delay)
+					elseif #delays > 0 then
+						delays[#delays] += pick.delay -- a frame failed: hold the previous one longer
+					end
+				end
+				if #files == 0 then
+					return finish(nil, "Couldn't convert the GIF (converter unreachable).")
+				end
 			end
 		end
 	else -- webp, avif, bmp, anything else: let the converter turn it into a PNG
@@ -1442,6 +1719,7 @@ function Window:SetBackground(url)
 	self._bgToken = (self._bgToken or 0) + 1
 	local token = self._bgToken
 	self._bgUrl = url
+	self:_bgStopAnim()
 	if not url or url == "" then
 		self._bgOn = false
 		self.BgImage.Visible = false
@@ -1452,7 +1730,18 @@ function Window:SetBackground(url)
 	end
 	self:_bgStatus("Loading…")
 	task.spawn(function()
-		local res, err = MacKit.LoadImage(url, self.Folder, self.Opts, function(msg)
+		local loadOpts = setmetatable({
+			-- a GIF decoding for the first time shows its first frame straight away
+			OnFirstFrame = function(id)
+				if token == self._bgToken and not self._dead then
+					self.BgImage.Image = id
+					self._bgOn = true
+					self.BgImage.Visible = self._bgShow ~= false
+					self:_applyTheme()
+				end
+			end,
+		}, { __index = self.Opts })
+		local res, err = MacKit.LoadImage(url, self.Folder, loadOpts, function(msg)
 			if token == self._bgToken then self:_bgStatus(msg) end
 		end)
 		if token ~= self._bgToken or self._dead then
@@ -1470,21 +1759,79 @@ function Window:SetBackground(url)
 		local what = #res.frames > 1 and string.format("Animated GIF, %d frames", #res.frames) or (res.kind or "image"):upper()
 		self:_bgStatus(what .. (res.cached and " · from cache" or " · downloaded"))
 		if #res.frames > 1 then
-			pcall(function() game:GetService("ContentProvider"):PreloadAsync(res.frames) end)
-			while token == self._bgToken and not self._dead do
-				for i, frame in ipairs(res.frames) do
-					if token ~= self._bgToken or self._dead then
-						return
-					end
-					-- paused while hidden or when animation is off (keeps the current frame)
-					if self.Visible and self._bgAnimate ~= false then
-						self.BgImage.Image = frame
-					end
-					task.wait(math.max(res.delays[i] or 0.1, 0.03))
-				end
-			end
+			self:_bgPlay(res, token)
 		end
 	end)
+end
+
+--[[ GIF playback. Swapping one ImageLabel's Image makes Roblox reload the texture, which stutters.
+	Instead every frame gets its own ImageLabel (all loaded once, up front) and only the current one is
+	drawn: the others sit at ImageTransparency 1, which keeps their textures in memory. Frames advance on
+	Heartbeat by elapsed time, so the GIF's real timing is kept even when the frame rate dips. ]]
+function Window:_bgPlay(res, token)
+	local base = self.BgImage
+	local alpha = base.ImageTransparency
+	local labels = {}
+	for i, id in ipairs(res.frames) do
+		local l = new("ImageLabel", {
+			Name = "Frame" .. i, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScaleType = Enum.ScaleType.Crop,
+			Image = id, ImageTransparency = i == 1 and alpha or 1, ZIndex = 0, Parent = base,
+		})
+		corner(l, 10)
+		labels[i] = l
+	end
+	self:_bgStatus(string.format("Loading %d frames…", #labels))
+	pcall(function() game:GetService("ContentProvider"):PreloadAsync(labels) end)
+	if token ~= self._bgToken or self._dead then
+		return
+	end
+	base.Image = "" -- the frame labels draw the picture now
+	self:_bgStatus(string.format("Animated GIF, %d frames%s", #labels, res.cached and " · from cache" or " · downloaded"))
+	local anim = { labels = labels, cur = 1 }
+	self._bgAnimState = anim
+	local acc = 0
+	anim.conn = RunService.Heartbeat:Connect(function(dt)
+		if token ~= self._bgToken or self._dead then
+			anim.conn:Disconnect()
+			return
+		end
+		if not (self.Visible and self._bgAnimate ~= false) then
+			return -- paused while hidden or switched off; keeps the current frame
+		end
+		acc += dt
+		local d = math.max(res.delays[anim.cur] or 0.1, 0.02)
+		if acc < d then
+			return
+		end
+		acc = acc >= d * 4 and 0 or acc - d -- after a long hitch, don't race to catch up
+		labels[anim.cur].ImageTransparency = 1
+		anim.cur = anim.cur % #labels + 1
+		labels[anim.cur].ImageTransparency = self._bgAlpha or base.ImageTransparency
+	end)
+	table.insert(self._conns, anim.conn)
+end
+
+function Window:_bgStopAnim()
+	local anim = self._bgAnimState
+	self._bgAnimState = nil
+	if anim and anim.conn then
+		anim.conn:Disconnect()
+	end
+	for _, c in ipairs(self.BgImage:GetChildren()) do
+		if c:IsA("ImageLabel") then
+			c:Destroy()
+		end
+	end
+end
+
+-- image visibility slider: the base image and the current GIF frame
+function Window:_bgSetTransparency(alpha)
+	self._bgAlpha = alpha
+	self.BgImage.ImageTransparency = alpha
+	local anim = self._bgAnimState
+	if anim then
+		anim.labels[anim.cur].ImageTransparency = alpha
+	end
 end
 
 function Window:_bgStatus(text)
@@ -3899,7 +4246,7 @@ function Window:_buildSettingsTab()
 		W:_applyTheme()
 	end })
 	bg:Slider("UI_BackgroundOpacity", { Title = "Image visibility", Min = 5, Max = 100, Default = 60, Rounding = 0, Suffix = "%", Callback = function(v)
-		W.BgImage.ImageTransparency = 1 - v / 100
+		W:_bgSetTransparency(1 - v / 100)
 	end })
 	bg:Toggle("UI_BackgroundAnimate", { Title = "Animate GIFs", Description = "Pauses while the window is hidden", Default = true, Callback = function(v)
 		W._bgAnimate = v

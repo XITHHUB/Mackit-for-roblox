@@ -68,7 +68,7 @@ Every option is optional.
 | `Logo` | — | Asset id, `rbxassetid://…` or an image link, shown next to the title and on the pill |
 | `BackgroundUrl` | — | Default window background (see [Background images](#background-images)) |
 | `ImageConverter` | `https://wsrv.nl/?url=%s&output=png` | Turns WebP/GIF/AVIF/BMP into PNG (`false` = never) |
-| `MaxGifFrames` / `GifWidth` | `48` / `720` | GIF animation limits |
+| `MaxGifFrames` / `GifWidth` | `300` / `480` | GIF limits: frames kept (extra frames are merged, keeping the speed) and frame width |
 | `Theme` | `"Dark"` | `"Light"` or `"Dark"` |
 | `Accent` | `#0A84FF` | Accent `Color3` |
 | `MenuKey` | `"RightControl"` | Show/hide key (name or `Enum.KeyCode`) |
