@@ -2037,19 +2037,35 @@ function Element:Destroy()
 end
 
 -- left label (+ description) taking the row minus `rightW`
+-- Title (+ description) on the left of a row. A description wraps onto as many lines as it needs
+-- and the row grows to fit (it never gets shorter than a normal row + 10 px).
+function Window:_labelStack(row, x, rightW, title, desc, weight, colorKey)
+	if not desc or desc == "" then
+		local holder = new("Frame", { Position = UDim2.fromOffset(x, 0), Size = UDim2.new(1, -(rightW + x + 20), 1, 0), BackgroundTransparency = 1, Parent = row })
+		local l = self:_text(holder, title, self.BODY, weight, colorKey, { Size = UDim2.fromScale(1, 1), TextTruncate = Enum.TextTruncate.AtEnd })
+		return holder, l
+	end
+	local minH = row.Size.Y.Offset + 10
+	row.Size = UDim2.new(1, 0, 0, minH)
+	row.AutomaticSize = Enum.AutomaticSize.Y
+	local holder = new("Frame", {
+		Position = UDim2.fromOffset(x, 0), Size = UDim2.new(1, -(rightW + x + 20), 0, minH),
+		AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Parent = row,
+	})
+	padding(holder, 8, 0, 8, 0)
+	list(holder, 1).VerticalAlignment = Enum.VerticalAlignment.Center
+	local l = self:_text(holder, title, self.BODY, weight, colorKey, { Size = UDim2.new(1, 0, 0, 17), TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 1 })
+	local d = self:_text(holder, desc, self.Compact and 13 or 11, W_REG, "Sec", {
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true,
+		TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = 2,
+	})
+	return holder, l, d
+end
+
 function Section:_label(el, row, rightW)
 	local W = self.Window
-	local holder = new("Frame", { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -(rightW + 32), 1, 0), BackgroundTransparency = 1, Parent = row })
-	local l = W:_text(holder, el.Title, W.BODY, W_REG, "Text", { Size = UDim2.fromScale(1, 1), TextTruncate = Enum.TextTruncate.AtEnd })
-	if el.Description and el.Description ~= "" then
-		row.Size = UDim2.new(1, 0, 0, row.Size.Y.Offset + 14)
-		l.Size = UDim2.new(1, 0, 0.5, 2)
-		l.TextYAlignment = Enum.TextYAlignment.Bottom
-		el.DescLabel = W:_text(holder, el.Description, W.Compact and 13 or 11, W_MED, "Sec", {
-			Position = UDim2.new(0, 0, 0.5, 3), Size = UDim2.new(1, 0, 0.5, -3), TextYAlignment = Enum.TextYAlignment.Top,
-			TextTruncate = Enum.TextTruncate.AtEnd,
-		})
-	end
+	local holder, l, d = W:_labelStack(row, 12, rightW, el.Title, el.Description, W_REG, "Text")
+	el.DescLabel = d
 	W:_tooltip(holder, el._cfg.Tooltip)
 	el.TitleLabel = l
 	return l
@@ -2985,29 +3001,21 @@ end
 function Section:Button(cfg)
 	local W = self.Window
 	local el, row = self:_new("Button", nil, cfg)
-	local btn = new("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = row })
-	W:_bind(btn, "BackgroundColor3", "Hover")
 	local colorKey = cfg.Style == "Destructive" and "Danger" or (cfg.Style == "Primary" and "Link") or "Text"
-	local holder = new("Frame", { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -44, 1, 0), BackgroundTransparency = 1, Parent = btn })
-	local l = W:_text(holder, el.Title, W.BODY, W_MED, colorKey, { Size = UDim2.fromScale(1, 1), TextTruncate = Enum.TextTruncate.AtEnd })
-	if el.Description and el.Description ~= "" then
-		row.Size = UDim2.new(1, 0, 0, W.ROW + 14)
-		l.Size = UDim2.new(1, 0, 0.5, 2)
-		l.TextYAlignment = Enum.TextYAlignment.Bottom
-		W:_text(holder, el.Description, W.Compact and 13 or 11, W_MED, "Sec", {
-			Position = UDim2.new(0, 0, 0.5, 3), Size = UDim2.new(1, 0, 0.5, -3), TextYAlignment = Enum.TextYAlignment.Top, TextTruncate = Enum.TextTruncate.AtEnd,
-		})
-	end
+	-- the label lives in the row (so a wrapping description can grow it); the button covers the row on top
+	local _, l = W:_labelStack(row, 12, 12, el.Title, el.Description, W_MED, colorKey)
+	local btn = new("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 2, Parent = row })
+	W:_bind(btn, "BackgroundColor3", "Hover")
 	-- disclosure chevron
 	local chev = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -16, 0.5, 0), Size = UDim2.fromOffset(8, 10), BackgroundTransparency = 1, Parent = btn })
 	for side = -1, 1, 2 do
 		local bar = new("Frame", {
 			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(4, 5 + side * 1.6), Size = UDim2.fromOffset(5, 1.6),
-			Rotation = 45 * side, BorderSizePixel = 0, Parent = chev,
+			Rotation = -45 * side, BorderSizePixel = 0, Parent = chev, -- "›": top bar "\", bottom bar "/"
 		})
 		W:_bind(bar, "BackgroundColor3", "Sec")
 	end
-	W:_tooltip(holder, cfg.Tooltip)
+	W:_tooltip(btn, cfg.Tooltip)
 	btn.MouseEnter:Connect(function() tween(btn, { BackgroundTransparency = W.T.HoverT }, 0.12) end)
 	btn.MouseLeave:Connect(function() tween(btn, { BackgroundTransparency = 1 }, 0.12) end)
 	btn.MouseButton1Down:Connect(function() tween(btn, { BackgroundTransparency = W.T.HoverT - 0.05 }, 0.08) end)
