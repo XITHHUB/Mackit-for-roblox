@@ -224,6 +224,29 @@ Window.Options.AutoParry:Hide()
 Window:SetBackground("https://i.imgur.com/abc123.gif")
 ```
 
+Or paste a link in **Settings → Background → Image link**. It is saved per profile.
+
+| Link | What happens |
+| --- | --- |
+| PNG, JPG | Downloaded and shown as-is |
+| GIF | Decoded in Luau (no converter): every frame, played at the GIF's own speed. The first frame shows at once; a big GIF (~300 frames) takes ~40 s the first time without dropping the game's frame rate, then loads from the cache in ~1 s. Pauses while the window is hidden |
+| WebP, AVIF, BMP, anything else | Converted to PNG by `ImageConverter` |
+| Discord (`cdn.discordapp.com` / `media.discordapp.net`) | Works while the link is valid: Discord links expire after about a day, but an image that already loaded keeps working from the cache |
+| `imgur.com/<id>`, GitHub `blob` pages, Dropbox | Turned into direct image links |
+| Asset id / `rbxassetid://…` | Used directly (no download) |
+
+The format is detected from the file itself, so links without an extension work too. If a host blocks the
+download, MacKit asks the converter to fetch it instead. Everything is cached in `<Folder>/cache`, so a link is
+only downloaded once. While a background shows, the sidebar and cards become slightly see-through.
+
+> WebP, AVIF and BMP links are sent to the converter service (wsrv.nl by default). Set `ImageConverter = false` to
+> keep links on your PC; PNG, JPG and GIF links still work, the other formats then don't.
+
+Useful from scripts: `MacKit.LoadImage(url, folder)` returns `{ frames = { contentId… }, delays = { seconds… }, kind }`,
+`MacKit.DecodeGif(bytes, options)` decodes a GIF into BMP frames, and `MacKit.ClearImageCache(folder)` empties the cache.
+
+## Settings tab
+
 | Section | What's in it |
 | --- | --- |
 | **Interface** | Theme, accent colour, UI scale (0.75–1.25), menu key, account card, watermark, keybind list, mute notifications (errors still show) |
