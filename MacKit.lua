@@ -603,7 +603,7 @@ function MacKit:CreateWindow(opts)
 	self.Holder = holder
 	self.Scale = new("UIScale", { Scale = self:_scale(), Parent = holder })
 	self.Shadow = shadow(holder, 0.45, 0)
-	local main = new("CanvasGroup", { Name = "Main", Size = UDim2.fromScale(1, 1), ZIndex = 1, Parent = holder })
+	local main = new("Frame", { Name = "Main", Size = UDim2.fromScale(1, 1), ClipsDescendants = true, ZIndex = 1, Parent = holder })
 	corner(main, 10) -- Sonoma window radius
 	self:_bind(main, "BackgroundColor3", "Window")
 	self:_stroke(main)
@@ -908,6 +908,11 @@ end
 function Window:_buildSidebar(main, side)
 	local sb = new("Frame", { Name = "Sidebar", Size = UDim2.new(0, side, 1, 0), BorderSizePixel = 0, Parent = main })
 	self:_bind(sb, "BackgroundColor3", "Sidebar")
+	-- Main is a plain Frame (sharp text), which clips square: round the sidebar's own left corners and
+	-- square its right edge with a filler strip so it matches the window's 10 px corners
+	corner(sb, 10)
+	local fill = new("Frame", { Name = "SquareEdge", Position = UDim2.new(1, -10, 0, 0), Size = UDim2.new(0, 10, 1, 0), BorderSizePixel = 0, Parent = sb })
+	self:_bind(fill, "BackgroundColor3", "Sidebar")
 	local div = new("Frame", { Size = UDim2.new(0, 1, 1, 0), Position = UDim2.new(1, -1, 0, 0), BorderSizePixel = 0, Parent = sb })
 	self:_bind(div, "BackgroundColor3", "Stroke")
 	self:_bind(div, "BackgroundTransparency", "StrokeT")
@@ -1212,6 +1217,49 @@ end
 --════════════════════════════════════════════════════════════════════════════
 -- Open / close
 --════════════════════════════════════════════════════════════════════════════
+-- The window is a plain Frame so text and icons stay sharp at any size: a CanvasGroup renders into a
+-- texture with a size limit and looks blurry when the window is big or maximized. For the short
+-- open/close fade only, the content is moved into a temporary CanvasGroup and moved back afterwards.
+function Window:_fadeBegin()
+	self._fadeToken = (self._fadeToken or 0) + 1
+	if not self._fader then
+		local f = new("CanvasGroup", { Name = "Fader", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Parent = self.Main })
+		corner(f, 10)
+		for _, c in ipairs(self.Main:GetChildren()) do
+			if c ~= f and c:IsA("GuiObject") then
+				c.Parent = f
+			end
+		end
+		self._fader = f
+	end
+	return self._fader, self._fadeToken
+end
+
+function Window:_fadeEnd(token)
+	local f = self._fader
+	if not f or token ~= self._fadeToken then
+		return -- a newer animation owns the fader
+	end
+	for _, c in ipairs(f:GetChildren()) do
+		if c:IsA("GuiObject") then
+			c.Parent = self.Main
+		end
+	end
+	f:Destroy()
+	self._fader = nil
+end
+
+-- fades the window frame itself (background + border) along with the content
+function Window:_fadeTo(alpha, t)
+	local f, token = self:_fadeBegin()
+	local stroke = self.Main:FindFirstChildOfClass("UIStroke")
+	tween(self.Main, { BackgroundTransparency = alpha }, t)
+	if stroke then
+		tween(stroke, { Transparency = alpha >= 1 and 1 or self.T.StrokeT }, t)
+	end
+	return tween(f, { GroupTransparency = alpha }, t), token
+end
+
 function Window:_openAnim()
 	local s = self:_scale()
 	local style = self.AnimStyle
@@ -1219,12 +1267,19 @@ function Window:_openAnim()
 	self.Pill.Visible = false
 	local pos = self.Holder.Position
 	if style == "None" then
-		self.Scale.Scale, self.Main.GroupTransparency, self.Shadow.ImageTransparency = s, 0, 0.45
+		self.Scale.Scale, self.Main.BackgroundTransparency, self.Shadow.ImageTransparency = s, 0, 0.45
 		return
 	end
-	self.Main.GroupTransparency = 1
+	local f = self:_fadeBegin()
+	f.GroupTransparency = 1
+	self.Main.BackgroundTransparency = 1
 	self.Shadow.ImageTransparency = 1
-	tween(self.Main, { GroupTransparency = 0 }, 0.22)
+	local tw, token = self:_fadeTo(0, 0.22)
+	tw.Completed:Connect(function(state)
+		if state == Enum.PlaybackState.Completed then
+			self:_fadeEnd(token)
+		end
+	end)
 	tween(self.Shadow, { ImageTransparency = 0.45 }, 0.25)
 	if style == "Zoom" then
 		self.Scale.Scale = s * 0.96
@@ -1247,7 +1302,7 @@ function Window:_closeAnim()
 	if style ~= "None" then
 		local pos = self.Holder.Position
 		tween(self.Shadow, { ImageTransparency = 1 }, 0.18)
-		local tw = tween(self.Main, { GroupTransparency = 1 }, 0.18)
+		local tw, token = self:_fadeTo(1, 0.18)
 		if style == "Zoom" or style == "Pop" then
 			tween(self.Scale, { Scale = s * (style == "Pop" and 0.85 or 0.96) }, 0.18)
 		elseif style == "Slide" then
@@ -1256,6 +1311,10 @@ function Window:_closeAnim()
 		tw.Completed:Wait()
 		if style == "Slide" then
 			self.Holder.Position = pos
+		end
+		if not self.Visible then
+			-- hidden now: put the content back in the sharp Frame, still invisible, for the next open
+			self:_fadeEnd(token)
 		end
 	end
 	if not self.Visible then
