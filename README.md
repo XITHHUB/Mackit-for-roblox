@@ -53,7 +53,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/XITHHUB/Mackit-for-ro
 - **Themes**: Light and Dark (macOS colours), any accent colour, and a smooth fade when switching.
 - **Font**: Builder Sans, the closest Roblox font to SF Pro. It falls back to Gotham.
 - **Motion**: Quint/Out tweens of 0.18–0.25 s, with a 0.97 scale on press. Open and close animations: Zoom, Fade, Slide, Pop or None.
-- **Mobile**: touch devices get a larger layout with 44 px tap targets, and the sidebar becomes a top tab bar.
+- **Mobile**: phones and tablets work out of the box (see [Mobile](#mobile)).
 
 ## CreateWindow options
 
@@ -287,6 +287,27 @@ Useful from scripts: `MacKit.LoadImage(url, folder)` returns `{ frames = { conte
 The file is written only when something changed, so dragging a slider causes one write, not hundreds. A damaged
 file is backed up to `.bak` and defaults are loaded. Values for elements your script didn't create this run are
 kept, so a feature that's temporarily removed doesn't lose its setting.
+
+## Mobile
+
+On a touch-only device (`MacKit.IsMobile` is `true`) MacKit switches to its compact layout automatically.
+Pass `Compact = true / false` to force it either way.
+
+- **Sized for the screen.** The sidebar becomes a top tab bar, rows are 44 px tall, and switches, sliders and
+  checkboxes are larger. The window fills the screen up to 640 × 560 and refits when the phone rotates.
+- **Safe area.** The UI stays clear of Roblox's top bar, notches and the home indicator. Toasts, the watermark
+  and the reopen button all sit inside the safe area.
+- **No stuck hover states.** Hover effects are skipped on touch, and buttons return to their resting colour when you
+  lift your finger. Tooltips appear when you press and hold (scrolling cancels them).
+- **Keybinds you can tap.** Phones have no keys, so tapping a keybind's keycap runs it: Toggle flips it, and
+  Hold stays active while your finger is down. The keycap is outlined while the bind is on. Tap the mode label
+  (Toggle / Hold / Always) to change the mode; on desktop, click it or right-click the row. The keybind list overlay
+  starts hidden on phones.
+- **Popups stay on screen.** Dropdowns and the colour picker open upwards when there's no room below and are pushed
+  back inside the screen edges. Long lists show fewer rows on short screens, and the dropdown search box doesn't
+  pop up the on-screen keyboard by itself.
+- **Hiding and reopening.** Tap the yellow light to hide the window, then the floating button to bring it back
+  (drag the button anywhere). There's no resize corner on phones, and the green light fills the screen.
 
 ## Performance
 

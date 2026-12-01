@@ -41,7 +41,7 @@ local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
 local LP = Players.LocalPlayer
 
-local MacKit = { Version = "2.1.0" }
+local MacKit = { Version = "2.2.0" }
 
 --════════════════════════════════════════════════════════════════════════════
 -- Basics
@@ -782,6 +782,17 @@ local function isMove(input)
 	return input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch
 end
 
+-- Touch-only device (phone, or tablet without a mouse). Roblox fires MouseEnter on a tap but often
+-- never the matching MouseLeave, so hover effects would stick on: on touch they aren't connected at all.
+local TOUCH = UIS.TouchEnabled and not UIS.MouseEnabled
+MacKit.IsMobile = TOUCH
+local function onEnter(inst, fn)
+	if not TOUCH then inst.MouseEnter:Connect(fn) end
+end
+local function onLeave(inst, fn)
+	if not TOUCH then inst.MouseLeave:Connect(fn) end
+end
+
 local function mount(gui)
 	local spots = {}
 	pcall(function()
@@ -1148,8 +1159,12 @@ function MacKit:CreateWindow(opts)
 	self.UserScale = math.clamp(tonumber(peek("UI_Scale")) or 1, 0.75, 1.25)
 	self.AnimStyle = peek("UI_AnimationStyle") or opts.AnimationStyle or "Zoom"
 	self.ThemeFade = opts.ThemeFade ~= false
-	local touch = UIS.TouchEnabled and not UIS.KeyboardEnabled
-	self.Compact = opts.Compact == nil and touch or opts.Compact
+	self.Touch = TOUCH
+	if opts.Compact == nil then
+		self.Compact = TOUCH
+	else
+		self.Compact = opts.Compact == true
+	end
 	self.ROW = self.Compact and 44 or 36
 	self.BODY = self.Compact and 15 or 13
 	self.MenuKey = keyString(opts.MenuKey) or "RightControl"
@@ -1167,19 +1182,20 @@ function MacKit:CreateWindow(opts)
 	pcall(function()
 		if protectgui then protectgui(gui) elseif syn and syn.protect_gui then syn.protect_gui(gui) end
 	end)
+	if TOUCH then
+		-- phones: lay out inside the safe area, below Roblox's top bar and clear of notches / home bar
+		pcall(function() gui.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets end)
+	end
 	mount(gui)
 	self.Gui = gui
 
-	local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
 	local size = opts.Size or Vector2.new(600, 440)
 	if typeof(size) == "UDim2" then
 		size = Vector2.new(size.X.Offset, size.Y.Offset)
 	end
-	if self.Compact then
-		size = Vector2.new(math.min(640, vp.X - 24), math.min(560, vp.Y - 24))
-	end
-	self.BaseSize = size
-	self.FitScale = math.min(1, (vp.X - 24) / size.X, (vp.Y - 24) / size.Y)
+	self.ReqSize = size
+	self:_fitSize()
+	size = self.BaseSize
 
 	local holder = new("Frame", {
 		Name = "Window", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
@@ -1233,7 +1249,18 @@ function MacKit:CreateWindow(opts)
 	self:_buildSearchPage()
 
 	self.Overlay = new("Frame", { Name = "Overlay", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 50, Parent = holder })
-	self:_buildResizeGrip()
+	if not self.Compact then
+		self:_buildResizeGrip() -- compact windows are sized to the screen, so no drag-to-resize corner
+	end
+	-- rotating a phone / resizing the Roblox window: refit size, scale and position (once per frame)
+	table.insert(self._conns, gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		if self._refitQueued then return end
+		self._refitQueued = true
+		task.defer(function()
+			self._refitQueued = false
+			if not self._dead then self:_refit() end
+		end)
+	end))
 
 	self.Toasts = new("Frame", {
 		Name = "Toasts", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 16),
@@ -1341,6 +1368,52 @@ end
 
 function Window:_scale()
 	return self.FitScale * (self.UserScale or 1)
+end
+
+-- the space the UI may use: the ScreenGui's size (on touch that is already the safe area)
+function Window:_area()
+	local s = self.Gui and self.Gui.AbsoluteSize
+	if not s or s.X < 50 or s.Y < 50 then
+		s = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+	end
+	return s
+end
+
+-- compact windows fill the screen up to 640 x 560; others keep their size and scale down to fit
+function Window:_fitSize()
+	local vp = self:_area()
+	local margin = self.Compact and 16 or 24
+	local size = self.ReqSize
+	if self.Compact then
+		size = Vector2.new(math.max(280, math.min(640, vp.X - margin)), math.max(240, math.min(560, vp.Y - margin)))
+	end
+	self.BaseSize = size
+	self.FitScale = math.clamp(math.min((vp.X - margin) / size.X, (vp.Y - margin) / size.Y), 0.4, 1)
+end
+
+function Window:_refit()
+	self:_fitSize()
+	if self.Compact and not self._max then
+		self.Holder.Size = UDim2.fromOffset(self.BaseSize.X, self.BaseSize.Y)
+	end
+	if self.Visible then
+		self.Scale.Scale = self:_scale()
+	end
+	-- keep the window (and the pill) reachable after the screen shrank
+	local vp = self:_area()
+	local p = self.Holder.Position
+	local hx = math.max(0, vp.X / 2 - 60)
+	local hy = math.max(0, vp.Y / 2 - 40)
+	self.Holder.Position = UDim2.new(0.5, math.clamp(p.X.Offset, -hx, hx), 0.5, math.clamp(p.Y.Offset, -hy, hy))
+	local pill = self.Pill
+	if pill then
+		local pp = pill.Position
+		local ax = vp.X * pp.X.Scale + pp.X.Offset
+		local ay = vp.Y * pp.Y.Scale + pp.Y.Offset
+		if ax < 0 or ax > vp.X or ay < 0 or ay > vp.Y - 44 then
+			pill.Position = UDim2.new(0.5, 0, 0, TOUCH and 8 or 52)
+		end
+	end
 end
 
 function Window:_computeTheme()
@@ -1563,8 +1636,11 @@ function Window:_trafficLights(parent, pos)
 			tween(g, { TextTransparency = on and 0 or 1 }, 0.15)
 		end
 	end
-	row.MouseEnter:Connect(function() show(true) end)
-	row.MouseLeave:Connect(function() show(false) end)
+	onEnter(row, function() show(true) end)
+	onLeave(row, function() show(false) end)
+	if TOUCH then
+		show(true) -- no hover on touch: always show what each light does
+	end
 end
 
 -- macOS Sonoma System Settings layout: traffic lights, search, account card, tabs, app footer
@@ -1610,8 +1686,8 @@ function Window:_buildSidebar(main, side)
 	})
 	corner(card, 8)
 	self:_bind(card, "BackgroundColor3", "Hover")
-	card.MouseEnter:Connect(function() tween(card, { BackgroundTransparency = self.T.HoverT }, 0.15) end)
-	card.MouseLeave:Connect(function() tween(card, { BackgroundTransparency = 1 }, 0.15) end)
+	onEnter(card, function() tween(card, { BackgroundTransparency = self.T.HoverT }, 0.15) end)
+	onLeave(card, function() tween(card, { BackgroundTransparency = 1 }, 0.15) end)
 	local avatar = new("ImageLabel", { Position = UDim2.new(0, 6, 0.5, -18), Size = UDim2.fromOffset(36, 36), Parent = card })
 	corner(avatar, 18)
 	self:_bind(avatar, "BackgroundColor3", "Control")
@@ -1715,8 +1791,8 @@ function Window:_buildTitleBar(content)
 			local b = new("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1, Size = UDim2.fromOffset(28, 28), LayoutOrder = i, Parent = nav })
 			corner(b, 6)
 			self:_bind(b, "BackgroundColor3", "Hover")
-			b.MouseEnter:Connect(function() if b.Active then tween(b, { BackgroundTransparency = self.T.HoverT }, 0.12) end end)
-			b.MouseLeave:Connect(function() tween(b, { BackgroundTransparency = 1 }, 0.12) end)
+			onEnter(b, function() if b.Active then tween(b, { BackgroundTransparency = self.T.HoverT }, 0.12) end end)
+			onLeave(b, function() tween(b, { BackgroundTransparency = 1 }, 0.12) end)
 			self:_press(b)
 			b.MouseButton1Click:Connect(function() self:_navigate(dir) end)
 			self.NavButtons[dir] = { button = b, glyph = sideChevron(b, dir < 0, "Text", self) }
@@ -1948,8 +2024,9 @@ end
 
 function Window:_maximize()
 	self._max = not self._max
-	local vp = workspace.CurrentCamera.ViewportSize
-	local target = self._max and (Vector2.new(vp.X - 80, vp.Y - 80) / self.Scale.Scale) or self.BaseSize
+	local vp = self:_area()
+	local m = self.Compact and 16 or 80
+	local target = self._max and (Vector2.new(vp.X - m, vp.Y - m) / self.Scale.Scale) or self.BaseSize
 	tween(self.Holder, { Size = UDim2.fromOffset(target.X, target.Y), Position = UDim2.fromScale(0.5, 0.5) }, 0.25)
 	self:_dirty()
 end
@@ -1963,7 +2040,7 @@ function Window:_applyRect(r)
 	if type(r) ~= "table" or self.Compact then
 		return
 	end
-	local vp = workspace.CurrentCamera.ViewportSize
+	local vp = self:_area()
 	local w = math.clamp(tonumber(r.W) or self.BaseSize.X, 480, vp.X)
 	local h = math.clamp(tonumber(r.H) or self.BaseSize.Y, 320, vp.Y)
 	local x = math.clamp(tonumber(r.X) or 0, -vp.X / 2 + 60, vp.X / 2 - 60)
@@ -1976,7 +2053,7 @@ end
 function Window:_buildPill()
 	local pill = new("TextButton", {
 		Name = "Pill", Text = "", AutoButtonColor = false, AnchorPoint = Vector2.new(0.5, 0),
-		Position = UDim2.new(0.5, 0, 0, 52), Size = UDim2.fromOffset(44, 44), AutomaticSize = Enum.AutomaticSize.X,
+		Position = UDim2.new(0.5, 0, 0, TOUCH and 8 or 52), Size = UDim2.fromOffset(44, 44), AutomaticSize = Enum.AutomaticSize.X,
 		BackgroundTransparency = 0.08, Visible = false, ZIndex = 80, Parent = self.Gui,
 	})
 	corner(pill, 22)
@@ -2206,6 +2283,43 @@ function Window:_below(anchor, gap)
 	return UDim2.fromOffset(rel.X, rel.Y + anchor.AbsoluteSize.Y / s + (gap or 4))
 end
 
+-- Put a popup below `anchor`; once its size is known, flip it above when it would run off the bottom
+-- of the screen (phones are short) and nudge it back inside the left / right edges.
+function Window:_placePopup(shell, anchor, dx)
+	shell.Position = self:_below(anchor, 4) + UDim2.fromOffset(dx or 0, 0)
+	task.defer(function()
+		if not shell.Parent or self._dead then
+			return
+		end
+		local gui, s = self.Gui, self.Scale.Scale
+		local area, origin = gui.AbsoluteSize, gui.AbsolutePosition
+		local pos, size = shell.AbsolutePosition - origin, shell.AbsoluteSize
+		local pop = shell:FindFirstChildOfClass("UIScale") -- mid open-animation: measure the final size
+		if pop and pop.Scale > 0 then
+			size = size / pop.Scale
+		end
+		local ox, oy = shell.Position.X.Offset, shell.Position.Y.Offset
+		if pos.Y + size.Y > area.Y - 8 then
+			local a = anchor.AbsolutePosition.Y - origin.Y
+			local up = a - 4 - size.Y -- top edge if opened upwards
+			local targetY = up >= 8 and up or math.max(8, area.Y - 8 - size.Y)
+			oy += (targetY - pos.Y) / s
+		end
+		if pos.X + size.X > area.X - 8 then
+			ox -= (pos.X + size.X - area.X + 8) / s
+		elseif pos.X < 8 then
+			ox += (8 - pos.X) / s
+		end
+		shell.Position = UDim2.fromOffset(ox, oy)
+	end)
+end
+
+-- how many list rows of height `rowH` fit in a popup on this screen (3–9)
+function Window:_popupRows(rowH)
+	local usable = self:_area().Y * 0.6 / self.Scale.Scale
+	return math.clamp(math.floor(usable / rowH), 3, 9)
+end
+
 function Window:_popupFrame(width)
 	self:_closePopups()
 	local layer = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 50, Parent = self.Overlay })
@@ -2230,11 +2344,18 @@ function Window:_tooltip(target, textOrFn)
 	if not textOrFn then
 		return
 	end
-	-- every tooltip shares one label per window; showing one just moves and retexts it
-	target.MouseEnter:Connect(function()
+	-- every tooltip shares one label per window; showing one just moves and retexts it.
+	-- Mouse: hover 0.4 s. Touch: press and hold 0.45 s (released, it hides).
+	local function hide()
+		self._tipToken = (self._tipToken or 0) + 1
+		if self._tip then
+			self._tip.Visible = false
+		end
+	end
+	local function arm(delay)
 		self._tipToken = (self._tipToken or 0) + 1
 		local my = self._tipToken
-		task.delay(0.4, function()
+		task.delay(delay, function()
 			if my ~= self._tipToken or self._dead or not target.Parent then
 				return
 			end
@@ -2260,13 +2381,21 @@ function Window:_tooltip(target, textOrFn)
 			tip.Visible = true
 			tween(tip, { TextTransparency = 0 }, 0.15)
 		end)
-	end)
-	target.MouseLeave:Connect(function()
-		self._tipToken = (self._tipToken or 0) + 1
-		if self._tip then
-			self._tip.Visible = false
-		end
-	end)
+	end
+	if TOUCH then
+		target.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.Touch then arm(0.45) end
+		end)
+		target.InputEnded:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.Touch then hide() end
+		end)
+		target.InputChanged:Connect(function(i) -- finger moved: it's a scroll, not a long press
+			if i.UserInputType == Enum.UserInputType.Touch and i.Delta.Magnitude > 2 then hide() end
+		end)
+	else
+		target.MouseEnter:Connect(function() arm(0.4) end)
+		target.MouseLeave:Connect(hide)
+	end
 end
 
 -- dims `target`, blocks input, explains why on click / hover
@@ -2500,8 +2629,8 @@ function Window:_button(parent, text, style, cb)
 			FontFace = font(W_MED), Size = UDim2.fromOffset(0, h), AutomaticSize = Enum.AutomaticSize.X, Parent = parent,
 		})
 		self:_bind(b, "TextColor3", "Link")
-		b.MouseEnter:Connect(function() b.Text = "<u>" .. text .. "</u>" end)
-		b.MouseLeave:Connect(function() b.Text = text end)
+		onEnter(b, function() b.Text = "<u>" .. text .. "</u>" end)
+		onLeave(b, function() b.Text = text end)
 		self:_press(b)
 		b.MouseButton1Click:Connect(function() self:_safe(cb) end)
 		return b
@@ -2524,10 +2653,16 @@ function Window:_button(parent, text, style, cb)
 		self:_stroke(b)
 	end
 	local function paint() tween(b, { BackgroundColor3 = col(self.T) }, 0.18) end
-	b.MouseEnter:Connect(function() state = "hover" paint() end)
-	b.MouseLeave:Connect(function() state = "bg" paint() end)
+	onEnter(b, function() state = "hover" paint() end)
+	onLeave(b, function() state = "bg" paint() end)
 	b.MouseButton1Down:Connect(function() state = "down" paint() end)
-	b.MouseButton1Up:Connect(function() state = "hover" paint() end)
+	-- touch has no hover: a released (or slid-off) finger goes straight back to the resting colour
+	b.MouseButton1Up:Connect(function() state = TOUCH and "bg" or "hover" paint() end)
+	if TOUCH then
+		b.InputEnded:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.Touch and state ~= "bg" then state = "bg" paint() end
+		end)
+	end
 	self:_press(b)
 	b.MouseButton1Click:Connect(function() self:_safe(cb) end)
 	return b
@@ -2980,8 +3115,8 @@ local function switchControl(W, row, onColorFn)
 			track.BackgroundColor3 = bg
 		end
 	end
-	track.MouseEnter:Connect(function() hover = true api.render(state, true) end)
-	track.MouseLeave:Connect(function() hover = false api.render(state, true) end)
+	onEnter(track, function() hover = true api.render(state, true) end)
+	onLeave(track, function() hover = false api.render(state, true) end)
 	track.MouseButton1Down:Connect(function()
 		tween(knob, { Size = UDim2.fromOffset(kn + 4, kn), Position = UDim2.fromOffset(state and (tw - kn - 6) or 2, (th - kn) / 2) }, 0.15)
 	end)
@@ -3034,8 +3169,8 @@ function Section:Checkbox(id, cfg)
 		st.Transparency = v and 0 or (hover and W.T.BoxT - 0.1 or W.T.BoxT)
 		for _, m in ipairs(marks) do m.Visible = v end
 	end
-	btn.MouseEnter:Connect(function() hover = true render() end)
-	btn.MouseLeave:Connect(function() hover = false render() end)
+	onEnter(btn, function() hover = true render() end)
+	onLeave(btn, function() hover = false render() end)
 	el._default = cfg.Default == true
 	function el:_set(v, silent)
 		v = v == true
@@ -3247,8 +3382,8 @@ function Section:_popupButton(row, w)
 	corner(b, W.Compact and 8 or 6)
 	W:_bind(b, "BackgroundColor3", "Popup")
 	W:_stroke(b)
-	b.MouseEnter:Connect(function() tween(b, { BackgroundColor3 = W.T.PopupHover }, 0.15) end)
-	b.MouseLeave:Connect(function() tween(b, { BackgroundColor3 = W.T.Popup }, 0.15) end)
+	onEnter(b, function() tween(b, { BackgroundColor3 = W.T.PopupHover }, 0.15) end)
+	onLeave(b, function() tween(b, { BackgroundColor3 = W.T.Popup }, 0.15) end)
 	W:_press(b)
 	return b, h
 end
@@ -3276,8 +3411,8 @@ function Section:Dropdown(id, cfg)
 	})
 	corner(btn, 6)
 	W:_bind(btn, "BackgroundColor3", "Hover")
-	btn.MouseEnter:Connect(function() tween(btn, { BackgroundTransparency = W.T.HoverT }, 0.12) end)
-	btn.MouseLeave:Connect(function() tween(btn, { BackgroundTransparency = 1 }, 0.12) end)
+	onEnter(btn, function() tween(btn, { BackgroundTransparency = W.T.HoverT }, 0.12) end)
+	onLeave(btn, function() tween(btn, { BackgroundTransparency = 1 }, 0.12) end)
 	W:_press(btn)
 	local text = W:_text(btn, "", W.BODY, W_REG, "Sec", {
 		Position = UDim2.fromOffset(6, 0), Size = UDim2.new(1, -28, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd,
@@ -3360,10 +3495,11 @@ function Section:Dropdown(id, cfg)
 
 	local function open()
 		local panel, shell = W:_popupFrame(math.max(bw + 24, 210))
-		shell.Position = W:_below(btn, 4) + UDim2.fromOffset(-12, 0)
+		W:_placePopup(shell, btn, -12)
 		padding(panel, 5)
 		list(panel, 4)
 		local ih = W.Compact and 40 or 24
+		local maxRows = W:_popupRows(ih + 1) -- fewer rows on short (phone) screens
 		local search
 		if #el.Values > 10 then
 			local sf = new("Frame", { Size = UDim2.new(1, 0, 0, ih + 2), LayoutOrder = 1, ZIndex = 52, Parent = panel })
@@ -3379,7 +3515,7 @@ function Section:Dropdown(id, cfg)
 			W:_bind(search, "PlaceholderColor3", "Sec")
 		end
 		local scroll = new("ScrollingFrame", {
-			Size = UDim2.new(1, 0, 0, math.min(#el.Values, 9) * (ih + 1)), BackgroundTransparency = 1, BorderSizePixel = 0,
+			Size = UDim2.new(1, 0, 0, math.min(#el.Values, maxRows) * (ih + 1)), BackgroundTransparency = 1, BorderSizePixel = 0,
 			ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), LayoutOrder = 2,
 			ZIndex = 52, Parent = panel,
 		})
@@ -3409,8 +3545,8 @@ function Section:Dropdown(id, cfg)
 				checkmark(new("Frame", { BackgroundTransparency = 1, Position = UDim2.new(0, 7, 0.5, -7), Size = UDim2.fromOffset(14, 14), ZIndex = 54, Parent = it }), 14, W.T.Text, 55)
 			end
 			local lbl = W:_text(it, tostring(v), W.BODY, W_REG, "Text", { Position = UDim2.fromOffset(28, 0), Size = UDim2.new(1, -36, 1, 0), ZIndex = 54, TextTruncate = Enum.TextTruncate.AtEnd })
-			it.MouseEnter:Connect(function() it.BackgroundTransparency = 0 lbl.TextColor3 = WHITE end)
-			it.MouseLeave:Connect(function() it.BackgroundTransparency = 1 lbl.TextColor3 = W.T.Text end)
+			onEnter(it, function() it.BackgroundTransparency = 0 lbl.TextColor3 = WHITE end)
+			onLeave(it, function() it.BackgroundTransparency = 1 lbl.TextColor3 = W.T.Text end)
 			it.MouseButton1Click:Connect(function()
 				if multi then
 					el.Value[v] = (not el.Value[v]) or nil
@@ -3438,9 +3574,11 @@ function Section:Dropdown(id, cfg)
 					x.it.Visible = q == "" or x.text:find(q, 1, true) ~= nil
 					if x.it.Visible then n += 1 end
 				end
-				scroll.Size = UDim2.new(1, 0, 0, math.max(1, math.min(n, 9)) * (ih + 1))
+				scroll.Size = UDim2.new(1, 0, 0, math.max(1, math.min(n, maxRows)) * (ih + 1))
 			end)
-			task.defer(function() search:CaptureFocus() end)
+			if not TOUCH then -- on phones focusing would pop the on-screen keyboard over the list
+				task.defer(function() search:CaptureFocus() end)
+			end
 		end
 	end
 	btn.MouseButton1Click:Connect(open)
@@ -3509,8 +3647,8 @@ function Section:Segmented(id, cfg)
 		corner(b, 5)
 		W:_bind(b, "TextColor3", "Text")
 		W:_bind(b, "BackgroundColor3", "Hover")
-		b.MouseEnter:Connect(function() if v ~= el.Value then tween(b, { BackgroundTransparency = W.T.HoverT }, 0.12) end end)
-		b.MouseLeave:Connect(function() tween(b, { BackgroundTransparency = 1 }, 0.12) end)
+		onEnter(b, function() if v ~= el.Value then tween(b, { BackgroundTransparency = W.T.HoverT }, 0.12) end end)
+		onLeave(b, function() tween(b, { BackgroundTransparency = 1 }, 0.12) end)
 		W:_press(b)
 		b.MouseButton1Click:Connect(function() b.BackgroundTransparency = 1 el:_set(v) end)
 	end
@@ -3634,7 +3772,7 @@ function Section:Colorpicker(id, cfg)
 
 	btn.MouseButton1Click:Connect(function()
 		local panel, shell = W:_popupFrame(248)
-		shell.Position = W:_below(btn, 4) - UDim2.fromOffset(248 - bw, 0)
+		W:_placePopup(shell, btn, -(248 - bw))
 		padding(panel, 12)
 		list(panel, 10)
 		local sv = new("TextButton", { Text = "", AutoButtonColor = false, Size = UDim2.new(1, 0, 0, 150), BackgroundColor3 = WHITE, LayoutOrder = 1, ZIndex = 52, Parent = panel })
@@ -3745,7 +3883,14 @@ function Section:Keybind(id, cfg)
 	local right = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(150, h), BackgroundTransparency = 1, Parent = row })
 	local rl = list(right, 6, Enum.FillDirection.Horizontal, Enum.HorizontalAlignment.Right)
 	rl.VerticalAlignment = Enum.VerticalAlignment.Center
-	local modeL = W:_text(right, "", 11, W_MED, "Sec", { AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, h), LayoutOrder = 1 })
+	-- the mode label is a button: tap / click cycles Toggle → Hold → Always (right-click the row still works)
+	local modeL = new("TextButton", {
+		Text = "", AutoButtonColor = false, BackgroundTransparency = 1, TextSize = W.Compact and 13 or 11, FontFace = font(W_MED),
+		AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(W.Compact and 44 or 0, h), LayoutOrder = 1, Parent = right,
+	})
+	W:_bind(modeL, "TextColor3", "Sec")
+	-- touch-only without a keyboard: keys can't be pressed, so the keycap itself runs the bind
+	local tapMode = TOUCH and not UIS.KeyboardEnabled
 	local chip = new("TextButton", { Text = "", AutoButtonColor = false, Size = UDim2.fromOffset(0, h), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2, Parent = right })
 	corner(chip, 5)
 	W:_bind(chip, "BackgroundColor3", "Keycap")
@@ -3760,10 +3905,11 @@ function Section:Keybind(id, cfg)
 	el.Held = false
 	local listening = false
 	local function render()
-		lbl.Text = listening and "Press a key…" or keyName(el.Value)
+		local active = tapMode and el.Mode ~= "Always" and el:GetState()
+		lbl.Text = listening and "Press a key…" or (tapMode and el.Value == "" and "Tap") or keyName(el.Value)
 		lbl.TextColor3 = listening and W.T.Sec or W.T.Text
-		st.Color = listening and W.T.Accent or W.T.Stroke
-		st.Transparency = listening and 0 or W.T.StrokeT
+		st.Color = (listening or active) and W.T.Accent or W.T.Stroke
+		st.Transparency = (listening or active) and 0 or W.T.StrokeT
 		modeL.Text = el.Mode
 	end
 	function el:_set(key, mode, silent)
@@ -3820,24 +3966,43 @@ function Section:Keybind(id, cfg)
 			listening = false
 			W._listen = nil
 			el:_set(t.Name)
+		elseif t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+			listening = false -- clicked / tapped elsewhere: cancel, keep the old key
+			W._listen = nil
+			render()
 		end
 	end
-	chip.MouseButton1Click:Connect(function()
-		listening = true
-		W._listen = listen
-		render()
-	end)
-	-- right-click the row cycles the mode
-	row.InputBegan:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton2 and not el._locked then
-			local n = MODES[(table.find(MODES, el.Mode) or 0) % #MODES + 1]
-			el:_set(el.Value, n)
-		end
-	end)
 	local function blocked()
 		return el._locked or (el.Section and el.Section._locked) or (el.Tab and el.Tab._locked) or W._dead
 	end
+	if tapMode then
+		chip.MouseButton1Click:Connect(function()
+			if el.Mode == "Toggle" then el:_key(true, true) end
+		end)
+		chip.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.Touch and el.Mode == "Hold" then el:_key(true, true) end
+		end)
+		chip.InputEnded:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.Touch and el.Mode == "Hold" then el:_key(false, true) end
+		end)
+	else
+		chip.MouseButton1Click:Connect(function()
+			listening = true
+			W._listen = listen
+			render()
+		end)
+	end
+	local function cycleMode()
+		if blocked() then return end
+		if el.Held then el:_key(false, true) end
+		el:_set(el.Value, MODES[(table.find(MODES, el.Mode) or 0) % #MODES + 1])
+	end
+	modeL.MouseButton1Click:Connect(cycleMode)
+	row.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton2 then cycleMode() end
+	end)
 	-- called by the window's dispatcher only for keys bound to this element
+	-- (also called by the keycap itself on touch devices)
 	function el:_key(down)
 		if down then
 			if blocked() then
@@ -3845,18 +4010,22 @@ function Section:Keybind(id, cfg)
 			end
 			if self.Mode == "Toggle" then
 				self.Toggled = not self.Toggled
-				W:RefreshKeybinds()
 				W:_safe(self.Callback, self.Toggled)
 			elseif self.Mode == "Hold" then
+				if self.Held then return end
 				self.Held = true
-				W:RefreshKeybinds()
 				W:_safe(self.Callback, true)
+			else
+				return
 			end
 		elseif self.Mode == "Hold" and self.Held then
 			self.Held = false
-			W:RefreshKeybinds()
 			W:_safe(self.Callback, false)
+		else
+			return
 		end
+		W:RefreshKeybinds()
+		if tapMode then render() end
 	end
 	W:_indexKey(el, nil, el.Value)
 	table.insert(W._keybinds, el)
@@ -3918,8 +4087,8 @@ function Section:Button(cfg)
 		W:_bind(bar, "BackgroundColor3", "Sec")
 	end
 	W:_tooltip(btn, cfg.Tooltip)
-	btn.MouseEnter:Connect(function() tween(btn, { BackgroundTransparency = W.T.HoverT }, 0.12) end)
-	btn.MouseLeave:Connect(function() tween(btn, { BackgroundTransparency = 1 }, 0.12) end)
+	onEnter(btn, function() tween(btn, { BackgroundTransparency = W.T.HoverT }, 0.12) end)
+	onLeave(btn, function() tween(btn, { BackgroundTransparency = 1 }, 0.12) end)
 	btn.MouseButton1Down:Connect(function() tween(btn, { BackgroundTransparency = W.T.HoverT - 0.05 }, 0.08) end)
 	W:_press(btn)
 	btn.MouseButton1Click:Connect(function() W:_safe(cfg.Callback) end)
@@ -4168,8 +4337,8 @@ function Window:_runSearch(text)
 			self:_text(b, el.Title, self.BODY, W_MED, "Text", { Position = UDim2.fromOffset(x, 4), Size = UDim2.new(1, -x - 12, 0.5, 0), TextTruncate = Enum.TextTruncate.AtEnd })
 			local where = (el.Tab and el.Tab.Name or "") .. ((el.Section and el.Section.Title) and ("  ›  " .. el.Section.Title) or "")
 			self:_text(b, where, 11, W_REG, "Sec", { Position = UDim2.new(0, x, 0.5, 2), Size = UDim2.new(1, -x - 12, 0.5, -6), TextTruncate = Enum.TextTruncate.AtEnd })
-			b.MouseEnter:Connect(function() b.BackgroundTransparency = self.T.HoverT end)
-			b.MouseLeave:Connect(function() b.BackgroundTransparency = 1 end)
+			onEnter(b, function() b.BackgroundTransparency = self.T.HoverT end)
+			onLeave(b, function() b.BackgroundTransparency = 1 end)
 			b.MouseButton1Click:Connect(function() self:_jumpTo(el) end)
 		end
 	end
@@ -4233,7 +4402,13 @@ function Window:_buildKeybindList()
 	self.KeybindRows = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 1, ZIndex = 71, Parent = f })
 	list(self.KeybindRows, 2)
 	local on = self.Config._peek("UI_KeybindList")
-	if on == nil then on = self.Opts.ShowKeybindList ~= false end
+	if on == nil then
+		if self.Opts.ShowKeybindList == nil then
+			on = not TOUCH -- phones have no keys to press, so the list starts hidden there
+		else
+			on = self.Opts.ShowKeybindList ~= false
+		end
+	end
 	self.KeybindListOn = on
 	self.KeybindList = f
 	f.Visible = false
@@ -4352,7 +4527,9 @@ function Window:Finalize()
 	self:RefreshKeybinds()
 	self._ready = true
 	if self.Opts.WelcomeToast ~= false then
-		self:Notify(self.Title, string.format("Loaded in %.2fs. Press %s to show or hide.", os.clock() - self._started, keyName(self.MenuKey)), 4, "Success")
+		local how = TOUCH and "Tap the yellow light to hide it, then the floating button to bring it back."
+			or string.format("Press %s to show or hide.", keyName(self.MenuKey))
+		self:Notify(self.Title, string.format("Loaded in %.2fs. %s", os.clock() - self._started, how), 4, "Success")
 	end
 end
 
