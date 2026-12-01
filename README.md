@@ -288,6 +288,31 @@ The file is written only when something changed, so dragging a slider causes one
 file is backed up to `.bak` and defaults are loaded. Values for elements your script didn't create this run are
 kept, so a feature that's temporarily removed doesn't lose its setting.
 
+## Performance
+
+MacKit 2.1 is built to stay light however many elements a hub has:
+
+- **Input is O(1) per event.** The window holds one `InputBegan`, one `InputChanged` and one `InputEnded`
+  connection in total. Keybinds live in an index keyed by key name, so a key press looks up only the binds on that
+  key; sliders, the colour picker, the resize grip and every draggable share a single active-drag slot. (2.0 added two
+  global connections per slider, keybind and drag handle, and each one ran on every mouse move.)
+- **Tab switching only touches two tabs** (the outgoing and incoming), and `GetTab` is a hash lookup.
+- **Dropdown and segmented values are checked with O(1) set lookups**, not list scans.
+- **The keybind overlay redraws at most once per frame** and reuses its rows instead of destroying and rebuilding them.
+- **Search is debounced** (one rebuild per pause in typing) and each element's lowercase search text is cached.
+- **Theme bindings are pruned automatically**, so popups, search rows and tooltips don't pile up in memory.
+- **Less churn:** one shared tooltip label, `TweenInfo` objects cached and reused, one looping tween for indeterminate
+  progress bars, no tween per mouse move while dragging a slider, and spinners that stop updating while off-screen.
+- **Less disk cache:** the `<Folder>/cache` folder is created only if a non-built-in icon is actually requested.
+
+Measured in a live client (8 tabs, 365 elements, 24 keybinds):
+
+| | 2.0 | 2.1 |
+| --- | --- | --- |
+| Build the window | 142 ms | 75 ms |
+| 200 × `RefreshKeybinds()` | 908 ms | 6 ms |
+| Global input connections | 115 | 3 |
+
 ## Executor support
 
 | Function | Used for | Without it |

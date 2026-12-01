@@ -41,7 +41,7 @@ local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
 local LP = Players.LocalPlayer
 
-local MacKit = { Version = "2.0.0" }
+local MacKit = { Version = "2.1.0" }
 
 --════════════════════════════════════════════════════════════════════════════
 -- Basics
@@ -103,7 +103,10 @@ local function loadFullIcons(folder)
 		if not src then
 			src = game:HttpGet(ICON_SOURCE)
 			if path and FILES then
-				pcall(writefile, path, src)
+				pcall(function()
+					if not isfolder(folder .. "/cache") then makefolder(folder .. "/cache") end
+					writefile(path, src)
+				end)
 			end
 		end
 		local t = loadstring(src)()
@@ -715,24 +718,36 @@ end
 local W_REG, W_MED, W_SEMI, W_BOLD = Enum.FontWeight.Regular, Enum.FontWeight.Medium, Enum.FontWeight.SemiBold, Enum.FontWeight.Bold
 
 local Q_OUT = Enum.EasingStyle.Quint
+local D_OUT = Enum.EasingDirection.Out
+-- TweenInfo objects are immutable: build each (style, direction, time) once and reuse it
+local tweenInfos = {}
+local function tinfo(t, style, dir)
+	local byStyle = tweenInfos[style]
+	if not byStyle then byStyle = {} tweenInfos[style] = byStyle end
+	local byDir = byStyle[dir]
+	if not byDir then byDir = {} byStyle[dir] = byDir end
+	local ti = byDir[t]
+	if not ti then ti = TweenInfo.new(t, style, dir) byDir[t] = ti end
+	return ti
+end
 local function tween(inst, props, t, style, dir)
-	local tw = TweenService:Create(inst, TweenInfo.new(t or 0.2, style or Q_OUT, dir or Enum.EasingDirection.Out), props)
+	local tw = TweenService:Create(inst, tinfo(t or 0.2, style or Q_OUT, dir or D_OUT), props)
 	tw:Play()
 	return tw
 end
 
 local function new(class, props)
 	local inst = Instance.new(class)
-	local parent
-	for k, v in pairs(props or {}) do
-		if k == "Parent" then
-			parent = v
-		else
-			inst[k] = v
+	if props then
+		local parent = props.Parent
+		for k, v in pairs(props) do
+			if k ~= "Parent" then
+				inst[k] = v
+			end
 		end
-	end
-	if parent then
-		inst.Parent = parent
+		if parent then
+			inst.Parent = parent -- parent last: property writes on an unparented instance are cheap
+		end
 	end
 	return inst
 end
@@ -891,17 +906,14 @@ local ELEMENTS = {
 	Colorpicker = true, Keybind = true, Paragraph = true, Button = true, Buttons = true, Label = true,
 	Separator = true, Progress = true, Spinner = true,
 }
-Tab.__index = function(_, k)
-	local v = rawget(Tab, k)
-	if v ~= nil then
-		return v
+-- Tab:Toggle(...) / Tab:AddToggle(...) forward to the tab's current section; built once, plain lookups
+for k in pairs(ELEMENTS) do
+	local function fwd(self, ...)
+		return Section[k](self:_section(), ...)
 	end
-	if ELEMENTS[k] then
-		return function(self, ...)
-			return Section[k](self:_section(), ...)
-		end
-	end
+	Tab[k], Tab["Add" .. k] = fwd, fwd
 end
+Tab.__index = Tab
 
 --════════════════════════════════════════════════════════════════════════════
 -- Config (one JSON file per player, many profiles)
@@ -920,7 +932,6 @@ local function makeConfig(W, opts)
 	if FILES then
 		pcall(function()
 			if not isfolder(W.Folder) then makefolder(W.Folder) end
-			if not isfolder(W.Folder .. "/cache") then makefolder(W.Folder .. "/cache") end
 		end)
 		local okRead, raw = pcall(function() return isfile(path) and readfile(path) or nil end)
 		if okRead and raw then
@@ -993,7 +1004,7 @@ local function makeConfig(W, opts)
 		end
 		lastBody = body
 		prof().SavedAt = os.time()
-		local ok = pcall(writefile, path, HttpService:JSONEncode(data))
+		local ok = pcall(function() writefile(path, HttpService:JSONEncode(data)) end)
 		return ok
 	end
 	-- apply the current profile to every element
@@ -1123,6 +1134,7 @@ function MacKit:CreateWindow(opts)
 	self.Flags = self.Options
 	self._paint, self._refresh, self._conns, self._tabs, self._unload = {}, {}, {}, {}, {}
 	self._elements, self._keybinds, self._toasts, self._overlays = {}, {}, {}, {}
+	self._paintN, self._userTabs, self._tabByName, self._keys = 0, 0, {}, {}
 	self.Title = opts.Title or "MacKit"
 	self.Version = opts.Version or "1.0.0"
 	self.SubTitle = opts.SubTitle or ("v" .. self.Version)
@@ -1234,18 +1246,59 @@ function MacKit:CreateWindow(opts)
 	self:_buildWatermark()
 	self:_buildKeybindList()
 
-	-- menu key, Ctrl+F, keybinds
+	-- One connection per input signal for the whole window. Keybinds are indexed by key name
+	-- (self._keys[name] = { [element] = true }), so a key press is an O(1) lookup however many
+	-- keybinds exist; drags register a single active handler in self._drag.
+	local KC_F, KC_LCTRL, KC_RCTRL = Enum.KeyCode.F, Enum.KeyCode.LeftControl, Enum.KeyCode.RightControl
+	local keys = self._keys
+	local function dispatch(name, down)
+		local bucket = keys[name]
+		if bucket then
+			for el in pairs(bucket) do
+				el:_key(down)
+			end
+		end
+	end
 	table.insert(self._conns, UIS.InputBegan:Connect(function(input, gp)
-		if self._listening then
+		local listen = self._listen
+		if listen then
+			listen(input)
 			return
 		end
-		if input.KeyCode == Enum.KeyCode.F and (UIS:IsKeyDown(Enum.KeyCode.LeftControl) or UIS:IsKeyDown(Enum.KeyCode.RightControl)) and self.SearchBox then
+		local kc = input.KeyCode
+		if kc == KC_F and self.SearchBox and (UIS:IsKeyDown(KC_LCTRL) or UIS:IsKeyDown(KC_RCTRL)) then
 			if not self.Visible then self:Toggle(true) end
 			task.defer(function() self.SearchBox:CaptureFocus() end)
 			return
 		end
-		if not gp and (input.KeyCode.Name == self.MenuKey) then
+		if gp then
+			return
+		end
+		local kn = kc.Name
+		if kn == self.MenuKey then
 			self:Toggle()
+		end
+		dispatch(kn, true)
+		if kc == Enum.KeyCode.Unknown then
+			dispatch(input.UserInputType.Name, true)
+		end
+	end))
+	table.insert(self._conns, UIS.InputChanged:Connect(function(input)
+		local d = self._drag
+		if d and isMove(input) then
+			d[1](input)
+		end
+	end))
+	table.insert(self._conns, UIS.InputEnded:Connect(function(input)
+		local d = self._drag
+		if d and isClick(input) then
+			self._drag = nil
+			if d[2] then d[2](input) end
+		end
+		local kc = input.KeyCode
+		dispatch(kc.Name, false)
+		if kc == Enum.KeyCode.Unknown then
+			dispatch(input.UserInputType.Name, false)
 		end
 	end))
 
@@ -1308,10 +1361,36 @@ function Window:_computeTheme()
 	self.T = t
 end
 
+-- Theme bindings: _paint[inst] = { [prop] = key }. Insert is O(1); bindings of destroyed instances
+-- (popups, search rows, tooltips) are pruned in bulk every 256 new bindings, so the table never
+-- grows without bound and the cost stays amortized O(1) per bind.
+local function prunePaint(paint)
+	for inst in pairs(paint) do
+		if inst.Parent == nil then
+			paint[inst] = nil
+		end
+	end
+end
+
 function Window:_bind(inst, prop, key)
-	table.insert(self._paint, { inst, prop, key })
+	local props = self._paint[inst]
+	if not props then
+		props = {}
+		self._paint[inst] = props
+		self._paintN += 1
+		if self._paintN >= 256 then
+			self._paintN = 0
+			prunePaint(self._paint)
+		end
+	end
+	props[prop] = key
 	inst[prop] = type(key) == "function" and key(self.T) or self.T[key]
 	return inst
+end
+
+-- one active drag at a time, driven by the window's single InputChanged / InputEnded connections
+function Window:_beginDrag(move, finish)
+	self._drag = { move, finish }
 end
 
 function Window:_stroke(inst, key)
@@ -1371,20 +1450,28 @@ end
 function Window:_applyTheme()
 	self:_computeTheme()
 	local fade = self.ThemeFade and self.Visible
-	for i = #self._paint, 1, -1 do
-		local e = self._paint[i]
-		local inst = e[1]
-		if not inst:IsDescendantOf(game) then
-			table.remove(self._paint, i)
+	local T = self.T
+	local paint = self._paint
+	for inst, props in pairs(paint) do
+		if inst.Parent == nil then
+			paint[inst] = nil -- destroyed: drop it (clearing an existing key during pairs is safe)
 		else
-			local v = type(e[3]) == "function" and e[3](self.T) or self.T[e[3]]
-			if fade and typeof(v) == "Color3" then
-				tween(inst, { [e[2]] = v }, 0.25, Enum.EasingStyle.Quad)
-			else
-				inst[e[2]] = v
+			local tw
+			for prop, key in pairs(props) do
+				local v = type(key) == "function" and key(T) or T[key]
+				if fade and typeof(v) == "Color3" then
+					tw = tw or {}
+					tw[prop] = v
+				else
+					inst[prop] = v
+				end
+			end
+			if tw then
+				tween(inst, tw, 0.25, Enum.EasingStyle.Quad) -- one tween per instance, not per property
 			end
 		end
 	end
+	self._paintN = 0
 	for _, fn in ipairs(self._refresh) do
 		pcall(fn)
 	end
@@ -1402,24 +1489,17 @@ end
 
 -- generic drag; onEnd runs when released
 function Window:_draggable(handle, target, onEnd)
-	local dragging, start, origin
 	handle.InputBegan:Connect(function(input)
-		if isClick(input) then
-			dragging, start, origin = true, input.Position, target.Position
+		if not isClick(input) then
+			return
 		end
+		local start, origin = input.Position, target.Position
+		local ox, oy, sx, sy = origin.X.Offset, origin.Y.Offset, origin.X.Scale, origin.Y.Scale
+		self:_beginDrag(function(i)
+			local d = i.Position - start
+			target.Position = UDim2.new(sx, ox + d.X, sy, oy + d.Y)
+		end, onEnd)
 	end)
-	table.insert(self._conns, UIS.InputChanged:Connect(function(input)
-		if dragging and isMove(input) then
-			local d = input.Position - start
-			target.Position = UDim2.new(origin.X.Scale, origin.X.Offset + d.X, origin.Y.Scale, origin.Y.Offset + d.Y)
-		end
-	end))
-	table.insert(self._conns, UIS.InputEnded:Connect(function(input)
-		if dragging and isClick(input) then
-			dragging = false
-			if onEnd then onEnd() end
-		end
-	end))
 end
 
 function Window:_dirty()
@@ -1853,25 +1933,17 @@ function Window:_buildResizeGrip()
 		})
 		self:_bind(bar, "BackgroundColor3", "Sec")
 	end
-	local dragging, start, origin
-	grip.InputBegan:Connect(function(i)
-		if isClick(i) then
-			dragging, start, origin = true, i.Position, self.Holder.Size
+	grip.InputBegan:Connect(function(input)
+		if not isClick(input) then
+			return
 		end
-	end)
-	table.insert(self._conns, UIS.InputChanged:Connect(function(i)
-		if dragging and isMove(i) then
+		local start, origin = input.Position, self.Holder.Size
+		self:_beginDrag(function(i)
 			local d = (i.Position - start) / self.Scale.Scale
 			-- the window is centre-anchored: grow both ways so the grip stays under the pointer
 			self.Holder.Size = UDim2.fromOffset(math.max(480, origin.X.Offset + d.X * 2), math.max(320, origin.Y.Offset + d.Y * 2))
-		end
-	end))
-	table.insert(self._conns, UIS.InputEnded:Connect(function(i)
-		if dragging and isClick(i) then
-			dragging = false
-			self:_dirty()
-		end
-	end))
+		end, function() self:_dirty() end)
+	end)
 end
 
 function Window:_maximize()
@@ -2158,31 +2230,41 @@ function Window:_tooltip(target, textOrFn)
 	if not textOrFn then
 		return
 	end
-	local token, tip = 0, nil
+	-- every tooltip shares one label per window; showing one just moves and retexts it
 	target.MouseEnter:Connect(function()
-		token += 1
-		local my = token
+		self._tipToken = (self._tipToken or 0) + 1
+		local my = self._tipToken
 		task.delay(0.4, function()
-			local text = type(textOrFn) == "function" and textOrFn() or textOrFn
-			if my ~= token or not target:IsDescendantOf(game) or not text or text == "" then
+			if my ~= self._tipToken or self._dead or not target.Parent then
 				return
 			end
-			tip = new("TextLabel", {
-				Text = text, TextSize = 12, FontFace = font(W_MED), TextColor3 = hex("F5F5F7"), TextWrapped = true,
-				BackgroundTransparency = 0.06, AutomaticSize = Enum.AutomaticSize.Y, Size = UDim2.fromOffset(math.min(260, #text * 6.5 + 18), 0),
-				Position = self:_below(target, 6), ZIndex = 60, TextTransparency = 1, Parent = self.Overlay,
-			})
+			local text = type(textOrFn) == "function" and textOrFn() or textOrFn
+			if not text or text == "" then
+				return
+			end
+			local tip = self._tip
+			if not tip then
+				tip = new("TextLabel", {
+					TextSize = 12, FontFace = font(W_MED), TextColor3 = hex("F5F5F7"), TextWrapped = true,
+					BackgroundTransparency = 0.06, AutomaticSize = Enum.AutomaticSize.Y, ZIndex = 60, Visible = false, Parent = self.Overlay,
+				})
+				corner(tip, 6)
+				padding(tip, 5, 9)
+				self._tip = tip
+			end
+			tip.Text = text
 			tip.BackgroundColor3 = self.T.Tooltip
-			corner(tip, 6)
-			padding(tip, 5, 9)
+			tip.Size = UDim2.fromOffset(math.min(260, #text * 6.5 + 18), 0)
+			tip.Position = self:_below(target, 6)
+			tip.TextTransparency = 1
+			tip.Visible = true
 			tween(tip, { TextTransparency = 0 }, 0.15)
 		end)
 	end)
 	target.MouseLeave:Connect(function()
-		token += 1
-		if tip then
-			tip:Destroy()
-			tip = nil
+		self._tipToken = (self._tipToken or 0) + 1
+		if self._tip then
+			self._tip.Visible = false
 		end
 	end)
 end
@@ -2482,11 +2564,10 @@ function Window:Tab(title, icon, options)
 	end)
 
 	-- tile colour: options.Color, grey for Info/Settings, else the next palette colour
-	local userTabs = 0
-	for _, t in ipairs(self._tabs) do
-		if not t._system then userTabs += 1 end
+	tab.TileColor = options.Color or (system and TILE_GRAY) or TILE_COLORS[self._userTabs % #TILE_COLORS + 1]
+	if not system then
+		self._userTabs += 1
 	end
-	tab.TileColor = options.Color or (system and TILE_GRAY) or TILE_COLORS[userTabs % #TILE_COLORS + 1]
 
 	-- optional hero card at the top of the page (icon tile, title, description)
 	if options.Description and options.Description ~= "" then
@@ -2565,6 +2646,9 @@ function Window:Tab(title, icon, options)
 		self:SelectTab(tab)
 	end)
 	table.insert(self._tabs, tab)
+	if self._tabByName[title] == nil then
+		self._tabByName[title] = tab -- first tab with a name wins, as the old linear search did
+	end
 	self:_onTheme(function() tab:_paintButton() end)
 	tab:_refreshEmpty()
 	if not self.Selected and not system then
@@ -2643,9 +2727,7 @@ function Tab:Select()
 end
 
 function Window:GetTab(title)
-	for _, t in ipairs(self._tabs) do
-		if t.Name == title then return t end
-	end
+	return self._tabByName[title]
 end
 
 function Window:SelectTab(tab)
@@ -2656,13 +2738,19 @@ function Window:SelectTab(tab)
 		return
 	end
 	self:_closePopups()
-	local changed = self.Selected ~= tab
+	local prev = self.Selected
+	local changed = prev ~= tab
 	self.Selected = tab
-	for _, t in ipairs(self._tabs) do
-		t.Page.Visible = t == tab and not t._locked and not self._searching
-		t.LockScreen.Visible = t == tab and t._locked and not self._searching
-		t:_paintButton()
+	-- only the outgoing and incoming tabs change: O(1) however many tabs exist
+	if prev and changed then
+		prev.Page.Visible = false
+		prev.LockScreen.Visible = false
+		prev:_paintButton()
 	end
+	local searching = self._searching
+	tab.Page.Visible = not tab._locked and not searching
+	tab.LockScreen.Visible = tab._locked == true and not searching
+	tab:_paintButton()
 	if changed and not self._searching then
 		local pad = tab.Page:FindFirstChildOfClass("UIPadding")
 		if pad then
@@ -2817,8 +2905,13 @@ function Element:_encode() return self.Value end
 function Element:_reset() if self._set then self:_set(self._default) end end
 function Element:_load(v) if self._set then self:_set(v) end end
 function Element:Destroy()
+	local W = self.Window
+	if self.Type == "Keybind" then
+		W:_indexKey(self, self.Value, nil)
+		W:RefreshKeybinds()
+	end
 	self.Row:Destroy()
-	if self.Id then self.Window.Options[self.Id] = nil end
+	if self.Id and W.Options[self.Id] == self then W.Options[self.Id] = nil end
 end
 
 -- left label (+ description) taking the row minus `rightW`
@@ -2991,11 +3084,13 @@ function Section:Slider(id, cfg)
 		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(valW, 20),
 		TextXAlignment = Enum.TextXAlignment.Right,
 	})
+	local fillTw, knobTw
 	local function render(animate)
 		local rel = (el.Value - min) / math.max(max - min, 1e-9)
+		if fillTw then fillTw:Cancel() knobTw:Cancel() fillTw, knobTw = nil, nil end
 		if animate then
-			tween(fill, { Size = UDim2.fromScale(rel, 1) }, 0.12)
-			tween(knob, { Position = UDim2.fromScale(rel, 0.5) }, 0.12)
+			fillTw = tween(fill, { Size = UDim2.fromScale(rel, 1) }, 0.12)
+			knobTw = tween(knob, { Position = UDim2.fromScale(rel, 0.5) }, 0.12)
 		else
 			fill.Size = UDim2.fromScale(rel, 1)
 			knob.Position = UDim2.fromScale(rel, 0.5)
@@ -3004,13 +3099,15 @@ function Section:Slider(id, cfg)
 	end
 	el.Min, el.Max, el.Rounding = min, max, decimals
 	el._default = math.clamp(tonumber(cfg.Default) or min, min, max)
+	local dragging = false
 	function el:_set(v, silent)
 		v = tonumber(v)
 		if not v then return end
 		v = math.clamp(round(v, decimals), min, max)
 		local changed = v ~= self.Value
+		if not changed and not silent then return end -- same step while dragging: no work at all
 		self.Value = v
-		render(true)
+		render(not dragging) -- direct writes while dragging (no tween per mouse move)
 		if changed and not silent then self:_fire(v) end
 	end
 	function el:SetMax(m) max = m self:_set(math.min(self.Value, m)) render(false) end
@@ -3018,27 +3115,23 @@ function Section:Slider(id, cfg)
 	local saved = tonumber(el:_saved())
 	el.Value = saved and math.clamp(round(saved, decimals), min, max) or el._default
 	render(false)
-	local dragging = false
 	local function fromX(x)
 		local rel = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
 		el:_set(min + rel * (max - min))
 	end
+	local function onMove(i) fromX(i.Position.X) end
+	local function onEnd()
+		dragging = false
+		tween(knob, { Size = UDim2.fromOffset(knobS, knobS) }, 0.12)
+	end
 	hit.InputBegan:Connect(function(i)
 		if isClick(i) then
-			dragging = true
 			tween(knob, { Size = UDim2.fromOffset(knobS * 1.1, knobS * 1.1) }, 0.12)
-			fromX(i.Position.X)
+			fromX(i.Position.X) -- first jump animates
+			dragging = true
+			W:_beginDrag(onMove, onEnd)
 		end
 	end)
-	table.insert(W._conns, UIS.InputChanged:Connect(function(i)
-		if dragging and isMove(i) then fromX(i.Position.X) end
-	end))
-	table.insert(W._conns, UIS.InputEnded:Connect(function(i)
-		if dragging and isClick(i) then
-			dragging = false
-			tween(knob, { Size = UDim2.fromOffset(knobS, knobS) }, 0.12)
-		end
-	end))
 	el:_fire(el.Value)
 	return el
 end
@@ -3168,7 +3261,11 @@ function Section:Dropdown(id, cfg)
 	local multi = cfg.Multi == true
 	el.Multi = multi
 	el.Values = {}
-	for _, v in ipairs(cfg.Values or cfg.Options or {}) do table.insert(el.Values, v) end
+	local index = {} -- value -> true, so membership checks are O(1)
+	for _, v in ipairs(cfg.Values or cfg.Options or {}) do
+		table.insert(el.Values, v)
+		index[v] = true
+	end
 	local bw = W.Compact and 200 or 176
 	self:_label(el, row, bw)
 	-- Sonoma pop-up: borderless, value right-aligned with grey ⌃⌄, a soft background on hover
@@ -3193,7 +3290,7 @@ function Section:Dropdown(id, cfg)
 		for _, bar in ipairs(chevs:GetChildren()) do bar.BackgroundColor3 = W.T.Sec end
 	end)
 
-	local function has(v) return table.find(el.Values, v) ~= nil end
+	local function has(v) return v ~= nil and index[v] == true end
 	local function listOf(set)
 		local out = {}
 		for _, v in ipairs(el.Values) do if set[v] then table.insert(out, v) end end
@@ -3241,7 +3338,11 @@ function Section:Dropdown(id, cfg)
 	end
 	function el:Refresh(values, keepAll)
 		self.Values = {}
-		for _, x in ipairs(values or {}) do table.insert(self.Values, x) end
+		index = {}
+		for _, x in ipairs(values or {}) do
+			table.insert(self.Values, x)
+			index[x] = true
+		end
 		if multi then
 			local set = {}
 			for k in pairs(self.Value) do if has(k) then set[k] = true end end
@@ -3378,6 +3479,10 @@ function Section:Segmented(id, cfg)
 	local W = self.Window
 	local el, row = self:_new("Segmented", id, cfg, W.Compact and 52 or 40)
 	local opts = cfg.Values or cfg.Options or {}
+	local pos = {} -- value -> segment index
+	for i, v in ipairs(opts) do
+		if pos[v] == nil then pos[v] = i end
+	end
 	local segW = cfg.SegmentWidth or (W.Compact and 76 or 66)
 	local total = segW * #opts + 4
 	self:_label(el, row, total)
@@ -3390,7 +3495,7 @@ function Section:Segmented(id, cfg)
 	W:_bind(pill, "BackgroundColor3", "SegOn")
 	new("UIStroke", { Color = BLACK, Transparency = 0.92, Thickness = 0.5, Parent = pill })
 	local function render(animate)
-		local i = table.find(opts, el.Value)
+		local i = el.Value ~= nil and pos[el.Value]
 		if i then
 			local p = UDim2.fromOffset(2 + (i - 1) * segW, 2)
 			if animate then tween(pill, { Position = p }, 0.2) else pill.Position = p end
@@ -3412,14 +3517,14 @@ function Section:Segmented(id, cfg)
 	el.Values = opts
 	el._default = cfg.Default or opts[1]
 	function el:_set(v, silent)
-		if not table.find(opts, v) then return end
+		if v == nil or not pos[v] then return end
 		local changed = v ~= self.Value
 		self.Value = v
 		render(true)
 		if changed and not silent then self:_fire(v) end
 	end
 	local saved = el:_saved()
-	el.Value = table.find(opts, saved) and saved or el._default
+	el.Value = (saved ~= nil and pos[saved]) and saved or el._default
 	render(false)
 	el:_fire(el.Value)
 	return el
@@ -3600,14 +3705,21 @@ function Section:Colorpicker(id, cfg)
 			sync()
 			el:_set(Color3.fromHSV(h0, s0, v0), alpha)
 		end
-		sv.InputBegan:Connect(function(i) if isClick(i) then drag = "sv" update(i) end end)
-		hue.InputBegan:Connect(function(i) if isClick(i) then drag = "hue" update(i) end end)
-		if alphaBar then
-			alphaBar.InputBegan:Connect(function(i) if isClick(i) then drag = "alpha" update(i) end end)
+		local function stop() drag = nil end
+		local function start(kind)
+			return function(i)
+				if isClick(i) then
+					drag = kind
+					update(i)
+					W:_beginDrag(update, stop)
+				end
+			end
 		end
-		local c1 = UIS.InputChanged:Connect(function(i) if drag and isMove(i) then update(i) end end)
-		local c2 = UIS.InputEnded:Connect(function(i) if isClick(i) then drag = nil end end)
-		panel.Destroying:Connect(function() c1:Disconnect() c2:Disconnect() end)
+		sv.InputBegan:Connect(start("sv"))
+		hue.InputBegan:Connect(start("hue"))
+		if alphaBar then
+			alphaBar.InputBegan:Connect(start("alpha"))
+		end
 		field.FocusLost:Connect(function()
 			local ok, c = pcall(Color3.fromHex, (field.Text:gsub("#", "")))
 			if ok then
@@ -3658,6 +3770,13 @@ function Section:Keybind(id, cfg)
 		key = keyString(key) or self.Value
 		mode = table.find(MODES, mode) and mode or self.Mode
 		local changed = key ~= self.Value or mode ~= self.Mode
+		if key ~= self.Value then
+			W:_indexKey(self, self.Value, key)
+			if self.Held then -- rebinding mid-hold: release so Hold never sticks on
+				self.Held = false
+				W:_safe(self.Callback, false)
+			end
+		end
 		self.Value, self.Mode = key, mode
 		if mode == "Always" then self.Toggled = true end
 		render()
@@ -3683,9 +3802,29 @@ function Section:Keybind(id, cfg)
 	el.Mode = (type(saved) == "table" and table.find(MODES, saved.Mode)) and saved.Mode or el._defaultMode
 	if el.Mode == "Always" then el.Toggled = true end
 	W:_onTheme(render)
+	-- while listening, the window hands every InputBegan to this one function (and nothing else runs)
+	local function listen(input)
+		local t = input.UserInputType
+		if t == Enum.UserInputType.Keyboard then
+			local k = input.KeyCode
+			listening = false
+			W._listen = nil
+			if k == Enum.KeyCode.Escape then
+				render()
+			elseif k == Enum.KeyCode.Backspace then
+				el:_set("", nil)
+			else
+				el:_set(k.Name)
+			end
+		elseif t == Enum.UserInputType.MouseButton2 or t == Enum.UserInputType.MouseButton3 then
+			listening = false
+			W._listen = nil
+			el:_set(t.Name)
+		end
+	end
 	chip.MouseButton1Click:Connect(function()
 		listening = true
-		W._listening = true
+		W._listen = listen
 		render()
 	end)
 	-- right-click the row cycles the mode
@@ -3698,50 +3837,28 @@ function Section:Keybind(id, cfg)
 	local function blocked()
 		return el._locked or (el.Section and el.Section._locked) or (el.Tab and el.Tab._locked) or W._dead
 	end
-	local function matches(input)
-		local k = el.Value
-		return k ~= "" and (input.KeyCode.Name == k or input.UserInputType.Name == k)
-	end
-	table.insert(W._conns, UIS.InputBegan:Connect(function(input, gp)
-		if listening then
-			if input.UserInputType == Enum.UserInputType.Keyboard then
-				local k = input.KeyCode
-				listening = false
-				task.defer(function() W._listening = false end)
-				if k == Enum.KeyCode.Escape then
-					render()
-				elseif k == Enum.KeyCode.Backspace then
-					el:_set("", nil)
-				else
-					el:_set(k.Name)
-				end
-			elseif input.UserInputType == Enum.UserInputType.MouseButton2 or input.UserInputType == Enum.UserInputType.MouseButton3 then
-				listening = false
-				task.defer(function() W._listening = false end)
-				el:_set(input.UserInputType.Name)
+	-- called by the window's dispatcher only for keys bound to this element
+	function el:_key(down)
+		if down then
+			if blocked() then
+				return
 			end
-			return
-		end
-		if gp or blocked() or not matches(input) then
-			return
-		end
-		if el.Mode == "Toggle" then
-			el.Toggled = not el.Toggled
+			if self.Mode == "Toggle" then
+				self.Toggled = not self.Toggled
+				W:RefreshKeybinds()
+				W:_safe(self.Callback, self.Toggled)
+			elseif self.Mode == "Hold" then
+				self.Held = true
+				W:RefreshKeybinds()
+				W:_safe(self.Callback, true)
+			end
+		elseif self.Mode == "Hold" and self.Held then
+			self.Held = false
 			W:RefreshKeybinds()
-			W:_safe(el.Callback, el.Toggled)
-		elseif el.Mode == "Hold" then
-			el.Held = true
-			W:RefreshKeybinds()
-			W:_safe(el.Callback, true)
+			W:_safe(self.Callback, false)
 		end
-	end))
-	table.insert(W._conns, UIS.InputEnded:Connect(function(input)
-		if el.Mode == "Hold" and el.Held and matches(input) then
-			el.Held = false
-			W:RefreshKeybinds()
-			W:_safe(el.Callback, false)
-		end
-	end))
+	end
+	W:_indexKey(el, nil, el.Value)
 	table.insert(W._keybinds, el)
 	render()
 	W:RefreshKeybinds()
@@ -3875,9 +3992,9 @@ function Section:Progress(cfg)
 	local pct = W:_text(row, "", W.Compact and 13 or 11, W_MED, "Sec", {
 		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(valW, 20), TextXAlignment = Enum.TextXAlignment.Right,
 	})
-	local running = false
+	local loop -- one repeating tween for the indeterminate bar, created once and reused
 	function el:Set(v)
-		running = false
+		if loop then loop:Cancel() end
 		v = math.clamp(tonumber(v) or 0, 0, 1)
 		self.Value = v
 		fill.Position = UDim2.new()
@@ -3886,18 +4003,12 @@ function Section:Progress(cfg)
 	end
 	el.SetValue = el.Set
 	function el:SetIndeterminate()
-		if running then return end
-		running = true
+		if loop and loop.PlaybackState == Enum.PlaybackState.Playing then return end
 		pct.Text = ""
 		fill.Size = UDim2.fromScale(0.28, 1)
-		task.spawn(function()
-			while running and fill.Parent do
-				fill.Position = UDim2.fromScale(-0.3, 0)
-				local tw = TweenService:Create(fill, TweenInfo.new(1.1, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut), { Position = UDim2.fromScale(1, 0) })
-				tw:Play()
-				tw.Completed:Wait()
-			end
-		end)
+		fill.Position = UDim2.fromScale(-0.3, 0)
+		loop = loop or TweenService:Create(fill, TweenInfo.new(1.1, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1), { Position = UDim2.fromScale(1, 0) })
+		loop:Play()
 	end
 	if cfg.Indeterminate then el:SetIndeterminate() else el:Set(cfg.Value or 0) end
 	return el
@@ -3926,11 +4037,15 @@ function Section:Spinner(cfg)
 		holder.Visible = true
 		task.spawn(function()
 			local step = 0
-			while running and holder.Parent do
-				for i, b in ipairs(bars) do
-					b.BackgroundTransparency = math.min(0.8, ((step - (i - 1)) % 8) * 0.11)
+			local page = el.Tab and el.Tab.Page
+			while running and holder.Parent and not W._dead do
+				-- off-screen (window hidden or another tab open): skip the 8 property writes
+				if W.Visible and (not page or page.Visible) then
+					for i, b in ipairs(bars) do
+						b.BackgroundTransparency = math.min(0.8, ((step - (i - 1)) % 8) * 0.11)
+					end
+					step += 1
 				end
-				step += 1
 				task.wait(0.9 / 8)
 			end
 		end)
@@ -3971,33 +4086,65 @@ local function visibleChain(el)
 	return not el._hidden and not (el.Section and el.Section._hidden) and not (el.Tab and el.Tab._hidden)
 end
 
+-- typing is debounced (one rebuild per pause, not per keystroke); clearing applies immediately
 function Window:_search(text)
+	self._searchToken = (self._searchToken or 0) + 1
+	local trimmed = (text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if trimmed == "" then
+		return self:_runSearch(text)
+	end
+	local my = self._searchToken
+	task.delay(0.12, function()
+		if my == self._searchToken and not self._dead then
+			self:_runSearch(text)
+		end
+	end)
+end
+
+-- lowercase search text per element, rebuilt only when its title / description change
+local function haystack(el)
+	local title, desc = el.Title or "", el.Description or ""
+	if el._hayTitle ~= title or el._hayDesc ~= desc then
+		el._hayTitle, el._hayDesc = title, desc
+		el._hay = string.lower(table.concat({ title, desc, el.Keywords or "", el.Tab and el.Tab.Name or "" }, " "))
+	end
+	return el._hay
+end
+
+function Window:_runSearch(text)
 	local q = string.lower((text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 	local page = self.SearchPage
-	for _, c in ipairs(page:GetChildren()) do
-		if c:IsA("GuiObject") then c:Destroy() end
+	if self._searchCard then
+		self._searchCard:Destroy()
+		self._searchCard = nil
 	end
 	if q == "" then
+		if not self._searching then
+			return
+		end
 		self._searching = false
 		page.Visible = false
 		self:SelectTab(self.Selected)
 		return
 	end
-	self._searching = true
-	self:_closePopups()
-	for _, t in ipairs(self._tabs) do
-		t.Page.Visible = false
-		t.LockScreen.Visible = false
+	if not self._searching then
+		-- entering search: only the selected tab is showing, so hide just that one
+		self._searching = true
+		self:_closePopups()
+		local cur = self.Selected
+		if cur then
+			cur.Page.Visible = false
+			cur.LockScreen.Visible = false
+			cur:_paintButton()
+		end
+		page.Visible = true
 	end
-	page.Visible = true
 	if self.PaneTitle then
 		self.PaneTitle.Text = "Results for “" .. text .. "”"
 	end
-	for _, t in ipairs(self._tabs) do
-		t:_paintButton()
-	end
 	self:_updateDivider()
 	local card = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 1, Parent = page })
+	self._searchCard = card
 	corner(card, 10)
 	self:_bind(card, "BackgroundColor3", "Surface")
 	self:_bind(card, "BackgroundTransparency", "CardT")
@@ -4005,8 +4152,7 @@ function Window:_search(text)
 	list(card, 0)
 	local n = 0
 	for _, el in ipairs(self._elements) do
-		local hay = string.lower(table.concat({ el.Title or "", el.Description or "", el.Keywords or "", el.Tab and el.Tab.Name or "" }, " "))
-		if el.Title ~= "" and visibleChain(el) and hay:find(q, 1, true) then
+		if el.Title ~= "" and el.Row.Parent and visibleChain(el) and haystack(el):find(q, 1, true) then
 			n += 1
 			if n > 60 then break end
 			local b = new("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, self.ROW + 8), LayoutOrder = n, Parent = card })
@@ -4093,23 +4239,60 @@ function Window:_buildKeybindList()
 	f.Visible = false
 end
 
+-- keybind index: self._keys[keyName] = { [element] = true }; moving an element is O(1)
+function Window:_indexKey(el, old, key)
+	local keys = self._keys
+	if old and old ~= "" and keys[old] then
+		keys[old][el] = nil
+		if next(keys[old]) == nil then keys[old] = nil end
+	end
+	if key and key ~= "" then
+		local bucket = keys[key]
+		if not bucket then bucket = {} keys[key] = bucket end
+		bucket[el] = true
+	end
+end
+
+-- Coalesced: any number of calls in one frame cause one redraw on the next resumption point.
+-- Rows are built once per keybind and reused (texts updated in place), never destroyed and rebuilt.
 function Window:RefreshKeybinds()
-	if not self.KeybindRows or self._dead then
+	if self._kbQueued or not self.KeybindRows or self._dead then
 		return
 	end
-	for _, c in ipairs(self.KeybindRows:GetChildren()) do
-		if c:IsA("GuiObject") then c:Destroy() end
-	end
+	self._kbQueued = true
+	task.defer(function()
+		self._kbQueued = false
+		if not self._dead then
+			self:_renderKeybinds()
+		end
+	end)
+end
+
+function Window:_renderKeybinds()
 	local n = 0
-	for _, el in ipairs(self._keybinds) do
-		if el.ShowInList and visibleChain(el) and el.Value ~= "" and el.Row.Parent then
-			n += 1
-			local locked = el._locked or (el.Section and el.Section._locked) or (el.Tab and el.Tab._locked)
-			local state = locked and "LOCK" or (el.Mode == "Hold" and (el.Held and "HOLD" or "OFF")) or (el:GetState() and "ON" or "OFF")
-			local r = new("Frame", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, LayoutOrder = n, ZIndex = 71, Parent = self.KeybindRows })
-			self:_text(r, el.Title, 12, W_REG, "Text", { Size = UDim2.new(1, -90, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 71 })
-			self:_text(r, keyName(el.Value), 11, W_MED, "Sec", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -40, 0, 0), Size = UDim2.new(0, 50, 1, 0), TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 71 })
-			self:_text(r, state, 11, W_SEMI, state == "ON" and "Accent" or "Sec", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.new(0, 34, 1, 0), TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 71 })
+	for i, el in ipairs(self._keybinds) do
+		local show = el.ShowInList and el.Value ~= "" and el.Row.Parent ~= nil and visibleChain(el)
+		local r = el._kbRow
+		if show and not r then
+			local f = new("Frame", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, LayoutOrder = i, ZIndex = 71, Parent = self.KeybindRows })
+			r = { frame = f, on = false }
+			r.title = self:_text(f, "", 12, W_REG, "Text", { Size = UDim2.new(1, -90, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 71 })
+			r.key = self:_text(f, "", 11, W_MED, "Sec", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -40, 0, 0), Size = UDim2.new(0, 50, 1, 0), TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 71 })
+			r.state = self:_text(f, "", 11, W_SEMI, function(T) return r.on and T.Accent or T.Sec end, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.new(0, 34, 1, 0), TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 71 })
+			el._kbRow = r
+		end
+		if r then
+			r.frame.Visible = show
+			if show then
+				n += 1
+				local locked = el._locked or (el.Section and el.Section._locked) or (el.Tab and el.Tab._locked)
+				local state = locked and "LOCK" or (el.Mode == "Hold" and (el.Held and "HOLD" or "OFF")) or (el:GetState() and "ON" or "OFF")
+				r.title.Text = el.Title
+				r.key.Text = keyName(el.Value)
+				r.state.Text = state
+				r.on = state == "ON"
+				r.state.TextColor3 = r.on and self.T.Accent or self.T.Sec
+			end
 		end
 	end
 	self.KeybindList.Visible = self.KeybindListOn and n > 0
